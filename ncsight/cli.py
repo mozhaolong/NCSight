@@ -294,6 +294,64 @@ def cmd_batch(args) -> int:
     return 0 if result.n_fail == 0 else 1
 
 
+def cmd_timeseries(args) -> int:
+    """多文件时序 + 科学指标。"""
+    from .core import PlotSpec, render
+    from .core.indicators import ALL_INDICATORS, indicator_title
+    from .core.series import SeriesBuilder
+
+    paths = SeriesBuilder.expand(args.inputs)
+    if not paths:
+        print("没有找到任何 nc 文件", file=sys.stderr)
+        return 2
+    print("共 %d 个文件" % len(paths))
+
+    inds_raw = (args.indicators or "").strip()
+    if inds_raw.lower() in ("all", "*"):
+        inds = list(ALL_INDICATORS)
+    else:
+        inds = [s.strip() for s in inds_raw.split(",") if s.strip()]
+    if args.spectrum:
+        inds = ["spectrum", "summary"]
+
+    spec = PlotSpec(
+        kind="spectrum" if args.spectrum else "series",
+        variable=args.variable or "",
+        series_variable=args.variable or "",
+        series_stat=args.stat,
+        bbox=list(args.bbox) if args.bbox else None,
+        series_point=tuple(args.point) if args.point else None,
+        indicators=inds,
+        preset=args.preset,
+        dpi=args.dpi,
+        title=args.title or None,
+    )
+    try:
+        res = render(spec, paths)
+    except Exception as exc:                            # noqa: BLE001
+        print("计算失败：%s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return 1
+
+    out = res.save(args.out)
+    print("已输出：%s" % out)
+
+    ts = res.series
+    if ts is not None:
+        print("")
+        print("序列：%s" % ts.caption())
+        print("  文件 %d 个（成功 %d），时间轴来源：%s"
+              % (ts.meta.get("n_files", 0), ts.meta.get("n_ok", 0),
+                 ts.time_source))
+        for w in (ts.meta.get("builder_warnings") or []):
+            print("  ⚠ %s" % w)
+    for r in (res.indicators or []):
+        if r.annotation:
+            print("  %-16s %s" % (indicator_title(r.key), r.annotation))
+        for k, v in (r.table or [])[:3]:
+            print("      %-14s %s" % (k, v))
+    return 0
+
+
 def cmd_export(args) -> int:
     """把数据导出成 CSV / NPZ / 文本（对应 Panoply 的 Export Data）。"""
     from .core import export as ex
@@ -454,6 +512,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_batch)
 
     # export
+    # ---- timeseries：多文件时序 + 科学指标 ----
+    p_ts = sub.add_parser("timeseries",
+                          help="多个 nc 文件 → 时序 + 科学指标（趋势/MK/季节/谱…）")
+    p_ts.add_argument("inputs", nargs="+",
+                      help="nc 文件、通配符或文件夹（可多个）")
+    p_ts.add_argument("-o", "--out", required=True, help="输出图像路径")
+    p_ts.add_argument("-v", "--variable", default="", help="变量名（默认自动选主轴变量）")
+    p_ts.add_argument("--stat", default="mean",
+                      help="空间统计：mean/median/max/min/std/p90/p10")
+    p_ts.add_argument("--bbox", nargs=4, type=float, metavar=("LON0","LON1","LAT0","LAT1"),
+                      help="区域范围")
+    p_ts.add_argument("--point", nargs=2, type=float, metavar=("LON","LAT"),
+                      help="取单点（优先于 --bbox）")
+    p_ts.add_argument("--indicators", default="trend,mk,sen,running,summary",
+                      help="要计算的指标，逗号分隔；'all' 表示全部")
+    p_ts.add_argument("--spectrum", action="store_true", help="只画功率谱")
+    p_ts.add_argument("--preset", default="double", help="图幅预设")
+    p_ts.add_argument("--dpi", type=int, default=150)
+    p_ts.add_argument("--title", default="")
+    p_ts.set_defaults(func=cmd_timeseries)
+
     s = sub.add_parser("export", help="导出数据为 CSV / NPZ / 文本")
     s.add_argument("dataset")
     s.add_argument("-v", "--variable")

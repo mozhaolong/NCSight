@@ -218,6 +218,10 @@ class PanelBase(QWidget):
 
     changed = Signal()
 
+    #: 时序面板专用：请求主窗口用「一批文件」而不是单个数据集去渲染
+    #: (文件路径列表, 要覆盖的 PlotSpec 字段)
+    runSeries = Signal(list, dict)
+
     title: str = "面板"
 
     def __init__(self, parent=None):

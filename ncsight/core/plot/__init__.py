@@ -16,9 +16,11 @@
 from .base import (PlotSpec, RenderResult, render, PLOT_KINDS, PROJECTIONS,
                    COLORBAR_LOCATIONS, compute_range, make_cmap_norm,
                    attach_colorbar, stats_annotation, resolve_kind)
+from .series_plot import render as render_series
 
 __all__ = [
     "PlotSpec", "RenderResult", "render", "PLOT_KINDS", "PROJECTIONS",
     "COLORBAR_LOCATIONS", "compute_range", "make_cmap_norm",
     "attach_colorbar", "stats_annotation", "resolve_kind",
+    "render_series",
 ]

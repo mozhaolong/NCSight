@@ -42,14 +42,21 @@ class RenderWorker(QObject):
         self._source: Optional[NcSource] = None   # 只允许本线程访问
 
     # ------------------------------------------------------------------
-    @Slot(int, str, object)
-    def do_render(self, req_id: int, path: str, spec: PlotSpec) -> None:
+    @Slot(int, object, object)
+    def do_render(self, req_id: int, target, spec: PlotSpec) -> None:
+        """
+        target 可以是单个文件路径，也可以是路径列表。
+        列表意味着「时序分析」—— 数据源是一批 nc 文件而不是一个数据集。
+        """
         result = None
         error = ""
         tb = ""
         try:
-            src = self._ensure_source(path)
-            result = render(spec, src)
+            if isinstance(target, (list, tuple)):
+                result = render(spec, list(target))
+            else:
+                src = self._ensure_source(target)
+                result = render(spec, src)
         except Exception as exc:                        # noqa: BLE001
             error = "%s: %s" % (type(exc).__name__, exc)
             tb = traceback.format_exc()
@@ -113,14 +120,14 @@ class RenderService(QObject):
         self._pending: Optional[tuple] = None
 
     # ------------------------------------------------------------------
-    def submit(self, req_id: int, path: str, spec: PlotSpec) -> None:
+    def submit(self, req_id: int, path, spec: PlotSpec) -> None:
         """请求渲染。若正在渲染则只保留最后一次，避免任务堆积。"""
         if self._busy:
             self._pending = (req_id, path, spec)
             return
         self._start(req_id, path, spec)
 
-    def _start(self, req_id: int, path: str, spec: PlotSpec) -> None:
+    def _start(self, req_id: int, path, spec: PlotSpec) -> None:
         self._busy = True
         self._current_id = req_id
         self.busyChanged.emit(True)
@@ -159,7 +166,7 @@ class RenderService(QObject):
 class _SubmitBridge(QObject):
     """把「主线程调用」转成「子线程执行」的信号桥。"""
 
-    requested = Signal(int, str, object)
+    requested = Signal(int, object, object)
 
     def __init__(self, worker: RenderWorker, parent=None):
         super().__init__(parent)

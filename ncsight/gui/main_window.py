@@ -56,6 +56,8 @@ class MainWindow(QMainWindow):
         self._spec = PlotSpec()
         self._last_error = ""
         self._panels: List = []
+        self._series_paths: List[str] = []      # 时序分析用的文件集合
+        self._series_panel = None
 
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
@@ -117,6 +119,7 @@ class MainWindow(QMainWindow):
         il = QVBoxLayout(inner)
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(0)
+        self._wire_run_series()
         for cls in CONTROL_PANEL_CLASSES:
             panel = cls()
             panel.changed.connect(self._on_panel_changed)
@@ -406,7 +409,54 @@ class MainWindow(QMainWindow):
         spec = self._collect_spec()
         spec = spec.clone(screen_cells=self._screen_cells())
         self._render_seq += 1
-        self.renderer.submit(self._render_seq, self._source.path, spec)
+        # 时序/谱：数据源是一批文件；其余图型用当前激活的那个数据集
+        if spec.kind in ("series", "spectrum") and self._series_paths:
+            target = list(self._series_paths)
+        elif self._source is not None:
+            target = self._source.path
+        else:
+            return
+        self.renderer.submit(self._render_seq, target, spec)
+
+    # ------------------------------------------------------------------
+    # 时序分析（多文件）
+    # ------------------------------------------------------------------
+    def _wire_run_series(self) -> None:
+        """把时序面板的「计算并出图」接到主窗口。"""
+        try:
+            from .panels import TimeSeriesPanel
+            from PySide6.QtWidgets import QApplication as _QA
+            for w in self.findChildren(TimeSeriesPanel) or []:
+                w.runSeries.connect(self._on_run_series)
+                self._series_panel = w
+        except Exception:                               # noqa: BLE001
+            self._series_panel = None
+
+    def _on_run_series(self, paths: list, changes: dict) -> None:
+        """时序面板请求：用这批文件、按这些参数渲染。"""
+        self._series_paths = list(paths or [])
+        if not self._series_paths:
+            self._hint("时序分析需要先添加 nc 文件")
+            return
+        spec = self._collect_spec()
+        for k, v in (changes or {}).items():
+            try:
+                setattr(spec, k, v)
+            except Exception:                           # noqa: BLE001
+                pass
+        # 时序图不做屏幕降采样（点的数量本来就少，降采样反而丢信息）
+        spec = spec.clone(screen_cells=0)
+        self._spec = spec
+        self._render_seq += 1
+        self.hint_label.setText("正在计算时序指标（%d 个文件）…"
+                                % len(self._series_paths))
+        self.renderer.submit(self._render_seq, list(self._series_paths), spec)
+
+    def _hint(self, text: str) -> None:
+        try:
+            self.hint_label.setText(text)
+        except Exception:                               # noqa: BLE001
+            pass
 
     def _screen_cells(self) -> int:
         """

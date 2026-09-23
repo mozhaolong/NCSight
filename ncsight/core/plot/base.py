@@ -26,6 +26,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ncsight import style
+from .. import colorbar as colorbar_mod
+from ..colorbar import ColorbarSpec
 from ..colormap import resolve_colormap, binned, make_norm
 from ..overlay import OverlaySpec
 from ..reader import NcSource, FieldData
@@ -41,6 +43,9 @@ PLOT_KINDS: Dict[str, str] = {
     "hovmoller": "Hovmöller 时间-经度/纬度",
     "section": "垂直剖面",
     "zonal": "纬向平均廓线",
+    # —— 多文件时序（数据源是一批 nc 文件，不是单个数据集）——
+    "series": "时序曲线（多文件）",
+    "spectrum": "功率谱（多文件）",
 }
 
 PROJECTIONS: List[Tuple[str, str]] = [
@@ -90,6 +95,18 @@ class PlotSpec:
     colorbar_location: str = "right"
     colorbar_label: Optional[str] = None
     colorbar_ticks: Optional[List[float]] = None
+    #: 色标外观（样式 / 尺寸 / 刻度 / 越界三角 / 标注位置）
+    colorbar: ColorbarSpec = field(default_factory=ColorbarSpec)
+
+    # ---------- 时序 / 多文件 ----------
+    #: 要统计的变量（留空 = 用 variable）
+    series_variable: str = ""
+    #: 空间统计方式：mean / median / max / min / std / p90 / p10
+    series_stat: str = "mean"
+    #: 单点取值 (lon, lat)，给了就优先于 bbox
+    series_point: Optional[Tuple[float, float]] = None
+    #: 要计算的科学指标（见 core/indicators.py 的 INDICATOR_CATALOG）
+    indicators: List[str] = field(default_factory=list)
 
     # ---------- 地图 ----------
     projection: str = "PlateCarree"
@@ -164,6 +181,7 @@ class PlotSpec:
     def from_dict(cls, d: Dict[str, Any]) -> "PlotSpec":
         d = dict(d or {})
         ov = d.pop("overlays", None)
+        cb = d.pop("colorbar", None)
         params = {f.name for f in dataclasses.fields(cls)}
         unknown = set(d) - params
         kw = {k: v for k, v in d.items() if k in params}
@@ -171,9 +189,14 @@ class PlotSpec:
         if isinstance(ov, dict):
             ov_params = {f.name for f in dataclasses.fields(OverlaySpec)}
             spec.overlays = OverlaySpec(**{k: v for k, v in ov.items() if k in ov_params})
+        if isinstance(cb, dict):
+            cb_params = {f.name for f in dataclasses.fields(ColorbarSpec)}
+            spec.colorbar = ColorbarSpec(**{k: v for k, v in cb.items()
+                                            if k in cb_params})
         if unknown:
             spec._unknown = sorted(unknown)          # type: ignore[attr-defined]
         return spec
+
 
     def clone(self, **changes) -> "PlotSpec":
         d = self.to_dict()
@@ -213,6 +236,9 @@ class RenderResult:
     spec: PlotSpec
     data: Optional[FieldData] = None
     mappable: Any = None
+    #: 时序渲染时才有：序列本身与算出的指标
+    series: Any = None
+    indicators: List[Any] = field(default_factory=list)
 
     def save(self, path: Optional[str] = None, **kw) -> str:
         path = path or self.spec.outfile or "ncsight.png"
@@ -225,9 +251,16 @@ class RenderResult:
 # --------------------------------------------------------------------------
 # 渲染调度
 # --------------------------------------------------------------------------
-def resolve_kind(spec: PlotSpec, source: NcSource) -> str:
+def resolve_kind(spec: PlotSpec, source) -> str:
     """若 spec.kind 为空或与数据不匹配，自动挑一个合适的图型。"""
     kind = (spec.kind or "").strip().lower()
+
+    # 时序/谱：数据源是一批文件或一条序列，不依赖单个 NcSource 的变量表
+    if kind in ("series", "spectrum"):
+        return kind
+    if source is None or not hasattr(source, "variables"):
+        return kind or "map"
+
     vi = source.variables.get(spec.variable)
     if vi is None:
         return kind or "map"
@@ -236,6 +269,7 @@ def resolve_kind(spec: PlotSpec, source: NcSource) -> str:
     if kind and kind in options:
         return kind
     return options[0] if options else "line"
+
 
 
 def compute_range(data: FieldData, spec: PlotSpec) -> Tuple[float, float]:
@@ -287,26 +321,40 @@ def make_cmap_norm(data: FieldData, spec: PlotSpec,
     return cmap, norm, (vmin, vmax)
 
 
-def render(spec: PlotSpec, source: NcSource,
+def render(spec: PlotSpec, source,
            fig=None, ax=None) -> RenderResult:
     """
     唯一渲染入口。根据 spec.kind 分发到具体图型模块。
+
+    `source` 的形态随图型而定：
+      * 地图 / 剖面 / Hovmöller / 折线 → 一个 `NcSource`
+      * 时序 / 功率谱 → 文件路径列表，或一条已构建好的 `TimeSeries`
     """
+    kind = resolve_kind(spec, source)
+
+    # 时序 / 功率谱走独立路径：它的「数据源」是一批文件或一条已构建的序列，
+    # 而不是单个 NcSource（也没有 variables 表可以查），所以最先分流。
+    if kind in ("series", "spectrum"):
+        from . import series_plot
+        return series_plot.render(spec, source, fig=fig, ax=ax)
+
     style.apply_theme(base_fontsize=spec.fontsize)
 
     if not spec.variable:
         # 用「主变量」启发式，而不是简单取第一个 ——
         # 否则 L3 产品一打开就是 qual_sst（质量标记）而不是 sst。
-        primary = source.primary_field()
+        try:
+            primary = source.primary_field()
+        except Exception:                               # noqa: BLE001
+            primary = None
         if primary is None:
             raise ValueError("数据集中没有可制图的变量")
         spec.variable = primary.name
 
-    kind = resolve_kind(spec, source)
-
     if kind == "map":
         from . import map_plot
         return map_plot.render(spec, source, fig=fig, ax=ax)
+
     if kind == "vector":
         from . import vector
         return vector.render(spec, source, fig=fig, ax=ax)
@@ -365,26 +413,192 @@ def prepare_field(fd: FieldData, spec: PlotSpec) -> FieldData:
 
 def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
                     ticks=None) -> Optional[Any]:
+    """
+    画色标。外观由 `spec.colorbar`（ColorbarSpec）控制，见 core/colorbar.py。
+
+    这里做了三件事让色标「好看」：
+      1. 越界三角默认按数据是否真的越界决定（auto），不再无脑两端加尖角
+      2. 把 "名称 [单位]" 拆开，样式 clean 下单位并入标注，少一行字
+      3. 按样式设置边框/刻度线/刻度字色，而不是 matplotlib 的粗黑默认值
+    """
     if not spec.show_colorbar or mappable is None:
         return None
-    loc = spec.colorbar_location or "right"
+
+    cb = getattr(spec, "colorbar", None) or ColorbarSpec()
+    sp = colorbar_mod.style_params(cb.style)
+
+    loc = colorbar_mod.location_of(spec, cb)
     orientation = "horizontal" if loc in ("top", "bottom") else "vertical"
-    kw = dict(orientation=orientation, pad=0.025, shrink=0.92,
-              extend="both", aspect=28 if orientation == "vertical" else 32)
+
+    # ---- 越界三角 ----
+    try:
+        norm = getattr(mappable, "norm", None)
+        vmin = float(getattr(norm, "vmin", 0.0))
+        vmax = float(getattr(norm, "vmax", 1.0))
+        data = getattr(mappable, "get_array", lambda: None)()
+        extend = colorbar_mod.resolve_extend(spec, cb, vmin, vmax, data)
+    except Exception:                                   # noqa: BLE001
+        extend = "neither"
+
+    extendfrac = cb.extendfrac or sp.get("extendfrac") or 0.04
+    kw = dict(orientation=orientation,
+              pad=max(0.005, cb.pad),
+              shrink=max(0.05, min(1.0, cb.shrink)),
+              aspect=cb.aspect,
+              extend=extend,
+              extendfrac=extendfrac)
+    if orientation == "vertical":
+        kw["fraction"] = max(0.008, cb.width)
+    else:
+        kw["fraction"] = max(0.02, cb.width * 1.6)
     if loc in ("left", "top"):
         kw["location"] = loc
-    cbar = fig.colorbar(mappable, ax=ax, **kw)
-    cbar.ax.tick_params(labelsize=max(6.5, spec.fontsize - 1.2), length=2.5, width=0.6)
-    if spec.colorbar_ticks:
-        cbar.set_ticks(spec.colorbar_ticks)
-    lbl = spec.colorbar_label or label
-    if lbl:
-        cbar.set_label(lbl, fontsize=max(7.0, spec.fontsize - 0.5))
+
     try:
-        cbar.outline.set_linewidth(0.6)
-        cbar.outline.set_edgecolor(style.COLORS["spine"])
+        cbar = fig.colorbar(mappable, ax=ax, **kw)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+    # ---- 刻度 ----
+    base_fs = spec.fontsize or 9.0
+    tick_fs = base_fs * sp.get("tick_size", 1.0) * (cb.tick_size_scale or 1.0)
+    cbar.ax.tick_params(
+        labelsize=max(5.0, tick_fs),
+        length=sp.get("tick_len", 2.6) * (1.6 if cb.tick_side == "in" else 1.0),
+        width=sp.get("tick_w", 0.6),
+        colors=sp.get("tick_color", "#6b7280"),
+        direction="in" if cb.tick_side == "in" else "out",
+    )
+    if sp.get("tick_len", 1) <= 0:
+        cbar.ax.tick_params(length=0.0)
+    fmt = colorbar_mod.build_tick_formatter(cb)
+    if fmt is not None:
+        cbar.ax.yaxis.set_major_formatter(fmt)
+        cbar.ax.xaxis.set_major_formatter(fmt)
+    vals = cb.tick_values if cb.tick_values else (ticks or spec.colorbar_ticks)
+    if vals:
+        try:
+            cbar.set_ticks(list(vals))
+        except Exception:                               # noqa: BLE001
+            pass
+    elif cb.nticks and cb.nticks > 1:
+        try:
+            bounds = np.asarray(cbar.get_ticks())
+            lo = float(getattr(mappable.norm, "vmin", bounds.min()))
+            hi = float(getattr(mappable.norm, "vmax", bounds.max()))
+            cbar.set_ticks(np.linspace(lo, hi, int(cb.nticks)))
+        except Exception:                               # noqa: BLE001
+            pass
+
+    # ---- 标注 ----
+    raw = cb.label or label or ""
+    name, unit = colorbar_mod.split_label(raw)
+    pos = cb.label_position or "auto"
+    if pos == "auto":
+        # 竖色标写在下方居中（比侧着读更省事）；横色标写在右边
+        pos = "right" if orientation == "horizontal" else "bottom"
+    if raw and pos != "none":
+        txt = name
+        if unit and cb.style in ("clean", "outline", "minimal"):
+            txt = "%s / %s" % (name, unit) if name else unit
+        elif unit:
+            txt = raw
+        lfs = cb.fontsize or max(6.8, base_fs - 0.4)
+        try:
+            if pos == "bottom":
+                cbar.ax.set_title("") if orientation == "vertical" else None
+                cbar.ax.set_xlabel(txt, fontsize=lfs,
+                                   color=style.COLORS["text"], labelpad=3)
+                if orientation == "vertical":
+                    cbar.set_label("")
+                    cbar.ax.xaxis.set_label_position("bottom")
+                    cbar.ax.xaxis.tick_top()
+                    cbar.ax.set_xlabel(txt, fontsize=lfs,
+                                       color=style.COLORS["text"], labelpad=3)
+            elif pos == "top":
+                cbar.ax.set_xlabel("")
+                cbar.ax.set_title(txt, fontsize=lfs,
+                                  color=style.COLORS["text"], pad=4)
+            else:
+                rot = 90 if orientation == "horizontal" else 270
+                if cb.label_rotate:
+                    cbar.set_label(txt, fontsize=lfs,
+                                   rotation=rot if orientation == "horizontal" else 90,
+                                   color=style.COLORS["text"], labelpad=7)
+                else:
+                    cbar.set_label(txt, fontsize=lfs,
+                                   color=style.COLORS["text"], labelpad=6)
+        except Exception:                               # noqa: BLE001
+            try:
+                cbar.set_label(txt, fontsize=lfs)
+            except Exception:                           # noqa: BLE001
+                pass
+
+    # ---- 边框 / 装饰 ----
+    ow = cb.outline_width if cb.outline_width >= 0 else sp.get("outline", 0.0)
+    try:
+        if ow and ow > 0:
+            cbar.outline.set_linewidth(ow)
+            cbar.outline.set_edgecolor(sp.get("outline_color", "#d1d5db"))
+        else:
+            cbar.outline.set_visible(False)
     except Exception:                                   # noqa: BLE001
         pass
+
+    # 分阶描边：每个色阶之间画一道白线
+    if cb.style == "banded":
+        try:
+            bc = sp.get("band_color", "#ffffff")
+            bw = sp.get("band_width", 0.7)
+            n = int(getattr(cbar.mappable.cmap, "N", 0) or 0)
+            bounds = getattr(cbar.mappable.norm, "boundaries", None)
+            if bounds is not None:
+                for b in np.asarray(bounds)[1:-1]:
+                    if orientation == "vertical":
+                        cbar.ax.axhline(b, color=bc, linewidth=bw, zorder=5)
+                    else:
+                        cbar.ax.axvline(b, color=bc, linewidth=bw, zorder=5)
+            elif n:
+                import matplotlib.colors as mcolors
+                lo = float(getattr(cbar.mappable.norm, "vmin", 0.0))
+                hi = float(getattr(cbar.mappable.norm, "vmax", 1.0))
+                for b in np.linspace(lo, hi, n + 1)[1:-1]:
+                    if orientation == "vertical":
+                        cbar.ax.axhline(b, color=bc, linewidth=bw, zorder=5)
+                    else:
+                        cbar.ax.axvline(b, color=bc, linewidth=bw, zorder=5)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    # 投影
+    sh = sp.get("shadow")
+    if sh:
+        try:
+            from matplotlib.patches import FancyBboxPatch
+            from matplotlib.transforms import ScaledTranslation
+            cbar.ax.patch.set_visible(False)
+            bb = cbar.ax.get_position()
+            pad = 0.012
+            shp = FancyBboxPatch(
+                (-pad, -pad), 1 + 2 * pad, 1 + 2 * pad,
+                boxstyle="round,pad=0.0,rounding_size=0.02",
+                transform=cbar.ax.transAxes, facecolor="#0f172a",
+                edgecolor="none", alpha=sh.get("alpha", 0.18),
+                zorder=0, clip_on=False)
+            cbar.ax.add_patch(shp)
+            shp.set_transform(cbar.ax.transAxes + ScaledTranslation(
+                sh.get("dx", 1.6) / 72.0, sh.get("dy", -1.6) / 72.0,
+                fig.dpi_scale_trans))
+        except Exception:                               # noqa: BLE001
+            pass
+
+    if cb.opaque:
+        try:
+            cbar.ax.set_facecolor("#ffffff")
+        except Exception:                               # noqa: BLE001
+            pass
+    return cbar
+
     return cbar
 
 

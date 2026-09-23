@@ -17,7 +17,12 @@ from .grid import (coarsen_field, coarsen_array, subset_bbox,
                    resample_regular, MAX_PROJECT_CELLS)
 from .overlay import OverlaySpec, add_overlays, add_overlays_plain, \
     cached_shapefiles, cartopy_available
-from .plot.base import PlotSpec, RenderResult, render, PLOT_KINDS, PROJECTIONS
+from .plot.base import (PlotSpec, RenderResult, render, PLOT_KINDS,
+                        PROJECTIONS)
+from .colorbar import (ColorbarSpec, STYLE_CATALOG as CBAR_STYLES,
+                       LOCATIONS as CBAR_LOCATIONS)
+from .series import TimeSeries, SeriesBuilder, parse_date_from_name
+from . import indicators
 
 __all__ = [
     "NcSource", "FieldData", "NcSourceError", "open_source",
@@ -30,4 +35,6 @@ __all__ = [
     "OverlaySpec", "add_overlays", "add_overlays_plain", "cached_shapefiles",
     "cartopy_available",
     "PlotSpec", "RenderResult", "render", "PLOT_KINDS", "PROJECTIONS",
+    "ColorbarSpec", "CBAR_STYLES", "CBAR_LOCATIONS",
+    "TimeSeries", "SeriesBuilder", "parse_date_from_name", "indicators",
 ]

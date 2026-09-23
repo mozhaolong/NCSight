@@ -13,6 +13,7 @@ from .scale_panel import ScalePanel
 from .map_panel import MapPanel
 from .analysis_panel import AnalysisPanel
 from .layout_panel import LayoutPanel
+from .timeseries_panel import TimeSeriesPanel
 
 # 右侧「绘图控制」里从上到下的面板顺序
 CONTROL_PANEL_CLASSES = [
@@ -21,10 +22,12 @@ CONTROL_PANEL_CLASSES = [
     MapPanel,
     AnalysisPanel,
     LayoutPanel,
+    TimeSeriesPanel,
 ]
 
 __all__ = [
     "PanelBase", "Section", "scrollable",
     "SourcePanel", "DataPanel", "ScalePanel", "MapPanel",
-    "AnalysisPanel", "LayoutPanel", "CONTROL_PANEL_CLASSES",
+    "AnalysisPanel", "LayoutPanel", "TimeSeriesPanel",
+    "CONTROL_PANEL_CLASSES",
 ]
