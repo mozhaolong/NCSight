@@ -119,10 +119,14 @@ class MainWindow(QMainWindow):
         il = QVBoxLayout(inner)
         il.setContentsMargins(0, 0, 0, 0)
         il.setSpacing(0)
-        self._wire_run_series()
         for cls in CONTROL_PANEL_CLASSES:
             panel = cls()
             panel.changed.connect(self._on_panel_changed)
+            # 时序面板有额外的 runSeries 信号，就地接上最稳 ——
+            # 放到循环外面用 findChildren 找，时机上容易踩空。
+            if hasattr(panel, "runSeries"):
+                panel.runSeries.connect(self._on_run_series)
+                self._series_panel = panel
             self._panels.append(panel)
             il.addWidget(panel)
         il.addStretch(1)
