@@ -25,6 +25,67 @@
 
 ---
 
+## [0.3.0] - 2026-09-23
+
+### 里程碑
+M3 · 科研增强：补上 Panoply 最缺的掩膜、分析与批处理能力。
+
+### 新增
+- `core/mask.py` —— 掩膜子系统
+  - `land_mask` / `ocean_mask`：基于 Natural Earth 陆地多边形抹掉陆地
+  - `polygon_mask` / `shapefile_mask`：用任意多边形或 `.shp` 圈定研究区
+  - `threshold_mask`：按数值区间过滤
+  - `quality_mask`：用质量标记变量（如 `qual_sst`）过滤低质量像元
+- `core/analyze.py` —— 分析算子
+  - `Analyzer.composite`：沿任意维度做 mean/min/max/std/median 合成
+  - `Analyzer.anomaly` / `anomaly_vs_mean`：距平（相对气候态或自身时间平均）
+  - `Analyzer.cross_compare`：跨文件/跨变量对比
+  - `Analyzer.vector_magnitude`：U/V 合成风速/流速
+  - `Analyzer.region_mean_series` / `point_series`：区域平均时间序列
+  - `smooth` / `gradient_magnitude`：高斯平滑与梯度强度（锋面检测）
+- `core/export.py` —— 导出子系统
+  - 图像：PNG / JPEG / TIFF / **PDF / SVG / EPS**（矢量，投稿用）
+  - 数据：`export_grid_csv` / `export_grid_npz` / `export_labeled_text`
+  - `export_overview`：整份数据集的结构说明
+  - `copy_to_clipboard`：一键复制到剪贴板
+- `core/animate.py` —— 沿任意维度导出动画（MP4 优先，无 ffmpeg 自动降级 GIF）
+- `core/batch.py` —— 批量出图
+  - 支持跨文件 / 跨变量 / 跨维度三种批量
+  - 文件名模板占位符：`{stem} {var} {index} {dim} {dimval}`
+  - 产出 `_batch_report.txt` 记录成功/失败/耗时
+- GUI 新增「筛选与分析」面板、动画/批量/导出对话框
+- GUI 新增四种画布交互模式：取值、框选缩放、平移、圈选区域
+
+### 变更
+- `PlotSpec` 新增掩膜相关字段（`mask_land` / `mask_polygon` /
+  `mask_shapefile` / `mask_range` / `quality_var` / `quality_accept`）
+- `OverlaySpec` 新增 `ocean` 图层开关
+
+---
+
+## [0.2.0] - 2026-09-23
+
+### 里程碑
+M2 · 白色简约图形界面：不写代码也能出图。
+
+### 新增
+- `gui/theme.py` —— 全局白色简约 QSS（与 matplotlib 主题共用同一套色值）
+- `gui/icons.py` —— 全部用 QPainter 现画的矢量图标，仓库内**无二进制资源**
+- `gui/main_window.py` —— 主窗口
+  - 三栏布局：变量树 / 画布 / 可折叠控制面板
+  - 完整中文菜单（文件 / 视图 / 绘图 / 分析 / 帮助）
+  - 面板改动 → 防抖 120ms → 重渲染（拖滑块不打满 CPU）
+  - 状态栏实时显示鼠标处的经纬度与数值
+- `gui/plot_view.py` —— matplotlib 画布 + 四种交互模式
+- `gui/panels/` —— 五个控制面板：数据 / 色标 / 地图 / 筛选分析 / 版式
+- `gui/dialogs.py` —— 关于、导出图像、导出数据、动画、批量、进度对话框
+- `config.py` —— 会话（Session）与用户偏好的保存/载入
+- 命令行新增 `ncsight gui [数据集]`
+
+### 变更
+- 变量树按「可绘图类型」分组，并标出中文类型与形状
+- 变量过滤三档：只显示可制图 / 只显示地理变量 / 显示全部
+
 ---
 
 ## [0.1.0] - 2026-09-23
@@ -64,8 +125,6 @@ M1 · 最小可用内核与命令行：打通「读 nc → 出图 → 存文件�
 - 曲线网格（swath）暂只做直出，未走正式重采样
 - `.cpt` 解析未支持带 alpha 通道的分段型
 - 动画导出建议帧数控制在数百帧以内
-
----
 
 ---
 
