@@ -16,6 +16,13 @@
 
 ## [Unreleased]
 
+### 计划中
+- （待补充）
+
+---
+
+## [0.4.0] - 2026-09-23
+
 ### 新增
 - **可双击运行的 Windows 可执行程序**（`NCSight.exe`）
   - 目录模式分发：`NCSight.exe` + `ncsight-cli.exe` + `_internal/`，
@@ -150,7 +157,7 @@ M1 · 最小可用内核与命令行：打通「读 nc → 出图 → 存文件�
 
 ---
 
-[Unreleased]: https://example.invalid/ncsight/compare/v0.3.0...HEAD
+[Unreleased]: https://example.invalid/ncsight/compare/v0.4.0...HEAD
 [0.3.0]: https://example.invalid/ncsight/compare/v0.2.0...v0.3.0
 [0.2.0]: https://example.invalid/ncsight/compare/v0.1.0...v0.2.0
 [0.1.0]: https://example.invalid/ncsight/releases/tag/v0.1.0
