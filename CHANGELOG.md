@@ -16,6 +16,13 @@
 
 ## [Unreleased]
 
+### 计划中
+- （待补充）
+
+---
+
+## [0.5.0] - 2026-09-24
+
 ### 新增
 - 界面渲染全面提速：打开数据集到出图 **13.4 秒 → 0.9 秒**，
   期间界面不再冻结（实测主线程最长卡顿 0 ms）
@@ -179,7 +186,7 @@ M1 · 最小可用内核与命令行：打通「读 nc → 出图 → 存文件�
 
 ---
 
-[Unreleased]: https://example.invalid/ncsight/compare/v0.4.0...HEAD
+[Unreleased]: https://example.invalid/ncsight/compare/v0.5.0...HEAD
 [0.3.0]: https://example.invalid/ncsight/compare/v0.2.0...v0.3.0
 [0.2.0]: https://example.invalid/ncsight/compare/v0.1.0...v0.2.0
 [0.1.0]: https://example.invalid/ncsight/releases/tag/v0.1.0

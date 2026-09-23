@@ -12,12 +12,12 @@ NCSight 版本信息的唯一来源（single source of truth）。
   PATCH  向后兼容的缺陷修复
 """
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 # 发布阶段：dev / alpha / beta / rc / stable
 __stage__ = "dev"
 
-__release_date__ = "2026-09-23"
+__release_date__ = "2026-09-24"
 
 # 应用标识
 APP_NAME = "NCSight"
