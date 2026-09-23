@@ -1,3 +1,12 @@
+# ---------- 打包 ----------
+build/
+dist/
+packaging/buildenv/
+_selftest_out.txt
+build_log.txt
+env_log.txt
+*.manifest
+
 # ---------- Python ----------
 __pycache__/
 *.py[cod]

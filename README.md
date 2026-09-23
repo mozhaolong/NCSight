@@ -11,7 +11,52 @@ NCSight 保留了 Panoply 最核心的那套「数据 → 切片 → 投影 → 
 
 ---
 
-## 一分钟上手
+## 两种用法
+
+### 方式一：双击 exe（推荐，跟 Panoply 一样）
+
+打包好的目录结构（与 Panoply 的 `exe + jars` 同构）：
+
+```
+NCSight/
+├── NCSight.exe          ← 双击它，启动图形界面
+├── ncsight-cli.exe      ← 命令行版，批量出图用
+└── _internal/           ← 依赖、离线底图、出图预设（不能删、不能单独移动）
+```
+
+把它整个拷到桌面或任意位置，双击 `NCSight.exe`，然后
+`文件 → 打开数据集…` 即可。**不需要装 Python，不需要装 conda。**
+
+> `_internal` 必须和 exe 待在一起 —— 跟 Panoply 要求 jars 文件夹不能移动是一个道理。
+
+### 方式二：从源码跑（开发用）
+
+```bash
+pip install -e ".[all]"
+ncsight gui  data.nc          # 图形界面
+ncsight plot data.nc -v sst -o sst.png   # 命令行
+```
+
+---
+
+## 从源码打包成 exe
+
+```bash
+python scripts/build_exe.py           # 生成图标 + 打包 + 自动自检
+python scripts/build_exe.py --clean   # 先清理再打包
+```
+
+产物在 `dist/NCSight/`。打包完成后会**自动跑一次 exe 自检**
+（离屏把「Qt 插件 → 离线底图 → 打开数据 → 出图 → 存盘」整条链路验一遍），
+比手工双击试错靠谱得多。也可以随时手动自检：
+
+```bash
+NCSight.exe --selftest  你的数据.nc
+```
+
+---
+
+## 一分钟上手（源码方式）
 
 ```bash
 # 环境（本项目固定使用这个 conda 环境）

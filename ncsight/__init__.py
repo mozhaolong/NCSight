@@ -23,6 +23,19 @@ from .version import (
     version_string,
 )
 
+# 打包成 exe 后，必须在任何库使用之前把资源路径摆正
+# （cartopy 底图目录、matplotlib 缓存目录等）。开发环境下这些设置无害，
+# 但为了不拖慢 `import ncsight`，只在 frozen 时自动执行。
+import sys as _sys
+if getattr(_sys, "frozen", False):
+    try:
+        from ._runtime import apply_once
+        RUNTIME_INFO = apply_once()
+    except Exception:                                   # noqa: BLE001
+        RUNTIME_INFO = {}
+else:
+    RUNTIME_INFO = {}
+
 __all__ = [
     "__version__",
     "APP_NAME",
@@ -30,4 +43,5 @@ __all__ = [
     "APP_SLOGAN",
     "version_info",
     "version_string",
+    "RUNTIME_INFO",
 ]

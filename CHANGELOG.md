@@ -16,6 +16,28 @@
 
 ## [Unreleased]
 
+### 新增
+- **可双击运行的 Windows 可执行程序**（`NCSight.exe`）
+  - 目录模式分发：`NCSight.exe` + `ncsight-cli.exe` + `_internal/`，
+    结构与 Panoply 的「exe + jars」一致；终端用户不需要装 Python / conda
+  - 离线底图随包分发（`_internal/cartopy_data/`），无网络也能画海岸线
+  - 出图预设库随包分发
+  - `scripts/build_exe.py`：一条命令完成「生成图标 → 打包 → 自动自检」
+  - `NCSight.exe --selftest`：离屏验证 Qt 插件 / 离线底图 / 打开数据 / 出图 / 存盘
+    整条链路，比人工双击试错可靠
+  - `scripts/make_build_env.py`：创建打包专用最小 venv
+    （避开日常环境里的 ML 依赖图，并用 OpenBLAS 版 numpy/scipy 替代 MKL，
+    产物从约 970 MB 降到约 390 MB）
+- `ncsight/_runtime.py`：冻结环境下的资源路径配置
+  （cartopy 底图目录、matplotlib 可写缓存目录、用户数据目录降级）
+- 应用图标 `NCSight.ico`，由 `scripts/make_icon.py` 用代码绘制（多尺寸 16–256）
+
+### 修复
+- 冻结环境下自检不退出：自检结束改用 `os._exit()` 强制终止，
+  避免 Qt / 字体管理器残留线程把进程挂住导致打包脚本卡死
+- 自检原本渲染全球全分辨率图，耗时数分钟易被误判为卡死；
+  改为小区域快检，同时新增 `--selftest-timeout` 兜底
+
 ### 计划中
 - 曲线网格（swath）的原生支持，接 `pyresample`
 - 自定义色表编辑器
