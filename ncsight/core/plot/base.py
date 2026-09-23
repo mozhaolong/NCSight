@@ -1,0 +1,415 @@
+# -*- coding: utf-8 -*-
+"""
+绘图规格（PlotSpec）与渲染调度
+==============================
+对应 Panoply 的 `PanPlotMeta` / `PanSavedSettings`。
+
+**这是整个软件最重要的设计。**
+一个 PlotSpec 完整描述「一张图长什么样」，并且可以无损序列化成 YAML/JSON。
+好处：
+  * 命令行一条命令就能重画同一张图（Panoply 的 Export CL Script 想要的效果）
+  * GUI 里的一切操作都归结为「改 PlotSpec → 重渲染」
+  * 出图脚本可以进版本管理，图随代码可复现
+  * 批量出图 = 遍历一批 PlotSpec
+
+渲染入口只有一个：`render(spec, source)`。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from dataclasses import dataclass, field, asdict
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ncsight import style
+from ..colormap import resolve_colormap, binned, make_norm
+from ..overlay import OverlaySpec
+from ..reader import NcSource, FieldData
+
+
+# --------------------------------------------------------------------------
+# 规格
+# --------------------------------------------------------------------------
+PLOT_KINDS: Dict[str, str] = {
+    "map": "经纬度地图",
+    "vector": "矢量场（风/流）",
+    "line": "折线 / 时间序列",
+    "hovmoller": "Hovmöller 时间-经度/纬度",
+    "section": "垂直剖面",
+    "zonal": "纬向平均廓线",
+}
+
+PROJECTIONS: List[Tuple[str, str]] = [
+    ("PlateCarree", "等距圆柱（经纬度）"),
+    ("Robinson", "Robinson"),
+    ("Mollweide", "Mollweide"),
+    ("EqualEarth", "Equal Earth"),
+    ("Orthographic", "正射（从太空看）"),
+    ("NorthPolarStereo", "北极立体"),
+    ("SouthPolarStereo", "南极立体"),
+    ("Mercator", "墨卡托"),
+    ("LambertConformal", "兰勃特等角圆锥"),
+    ("AlbersEqualArea", "阿尔伯斯等积圆锥"),
+    ("RotatedPole", "旋转极点"),
+    ("TransverseMercator", "横轴墨卡托"),
+    ("UTM", "UTM 通用横轴墨卡托"),
+]
+
+COLORBAR_LOCATIONS = [
+    ("right", "右侧"), ("left", "左侧"),
+    ("bottom", "下方"), ("top", "上方"),
+]
+
+
+@dataclass
+class PlotSpec:
+    """一张图的完整描述。可序列化、可比较、可版本管理。"""
+
+    # ---------- 数据选择 ----------
+    kind: str = "map"
+    variable: str = ""
+    select: Dict[str, Any] = field(default_factory=dict)   # 维度名 -> 索引或 "min"/"max"/"mean"
+    bbox: Optional[List[float]] = None                     # [lon_min, lon_max, lat_min, lat_max]
+    time_index: int = 0
+
+    # ---------- 色标 ----------
+    cmap: str = "auto"
+    table_path: Optional[str] = None
+    vmin: Optional[float] = None
+    vmax: Optional[float] = None
+    nbins: int = 21
+    discrete: bool = True
+    reverse: bool = False
+    log: bool = False
+    center_zero: bool = False
+    show_colorbar: bool = True
+    colorbar_location: str = "right"
+    colorbar_label: Optional[str] = None
+    colorbar_ticks: Optional[List[float]] = None
+
+    # ---------- 地图 ----------
+    projection: str = "PlateCarree"
+    lon0: float = 0.0
+    lat0: float = 0.0
+    overlays: OverlaySpec = field(default_factory=OverlaySpec)
+    show_grid: bool = True
+    grid_dx: Optional[float] = None
+    grid_dy: Optional[float] = None
+    grid_labels: bool = True
+    show_contours: bool = False
+    contour_levels: int = 8
+    contour_labels: bool = True
+    max_cells: int = 1_500_000              # 投影前的降采样上限
+
+    # ---------- 矢量场 ----------
+    vector_variable: str = ""
+    vector_step: int = 18
+    vector_scale: Optional[float] = None
+    vector_color: str = "#374151"
+    vector_width: float = 0.7
+    vector_units_scale: float = 1.0
+
+    # ---------- 掩膜 / 数据筛选（M3 科研增强）----------
+    mask_land: bool = False                 # 抹掉陆地，只留海洋
+    mask_polygon: Optional[List[List[float]]] = None    # [[lon,lat], ...]
+    mask_shapefile: Optional[str] = None
+    mask_range: Optional[List[float]] = None            # [vmin, vmax] 只保留区间内
+    quality_var: Optional[str] = None       # 质量标记变量名，如 qual_sst
+    quality_accept: str = "0:2"             # 接受的质量等级
+
+    # ---------- 一维图 ----------
+    xlog: bool = False
+    ylog: bool = False
+    marker: bool = False
+    line_color: Optional[str] = None
+    line_width: float = 1.2
+    invert_y: bool = False                  # 垂向剖面常用（深度向下）
+
+    # ---------- 版式 ----------
+    title: Optional[str] = None
+    subtitle: Optional[str] = None
+    preset: str = "double"
+    figsize: Optional[List[float]] = None
+    dpi: int = 150
+    fontsize: float = 9.0
+    xlabel: Optional[str] = None
+    ylabel: Optional[str] = None
+    show_stats: bool = False                # 图上标注 min/max/mean
+
+    # ---------- 导出 ----------
+    outfile: Optional[str] = None
+
+    # ------------------------------------------------------------------
+    # 序列化
+    # ------------------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        return _clean(asdict(self))
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "PlotSpec":
+        d = dict(d or {})
+        ov = d.pop("overlays", None)
+        params = {f.name for f in dataclasses.fields(cls)}
+        unknown = set(d) - params
+        kw = {k: v for k, v in d.items() if k in params}
+        spec = cls(**kw)
+        if isinstance(ov, dict):
+            ov_params = {f.name for f in dataclasses.fields(OverlaySpec)}
+            spec.overlays = OverlaySpec(**{k: v for k, v in ov.items() if k in ov_params})
+        if unknown:
+            spec._unknown = sorted(unknown)          # type: ignore[attr-defined]
+        return spec
+
+    def clone(self, **changes) -> "PlotSpec":
+        d = self.to_dict()
+        d.update(changes)
+        return PlotSpec.from_dict(d)
+
+    def update(self, **changes) -> "PlotSpec":
+        for k, v in changes.items():
+            if hasattr(self, k):
+                setattr(self, k, v)
+        return self
+
+    def save(self, path: str) -> str:
+        path = _ensure_ext(path, ".yaml")
+        _dump_yaml(self.to_dict(), path)
+        return path
+
+    @classmethod
+    def load(cls, path: str) -> "PlotSpec":
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            import yaml
+            data = yaml.safe_load(text)
+        return cls.from_dict(data or {})
+
+
+# --------------------------------------------------------------------------
+# 渲染结果
+# --------------------------------------------------------------------------
+@dataclass
+class RenderResult:
+    fig: Any
+    ax: Any
+    spec: PlotSpec
+    data: Optional[FieldData] = None
+    mappable: Any = None
+
+    def save(self, path: Optional[str] = None, **kw) -> str:
+        path = path or self.spec.outfile or "ncsight.png"
+        path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        self.fig.savefig(path, **kw)
+        return path
+
+
+# --------------------------------------------------------------------------
+# 渲染调度
+# --------------------------------------------------------------------------
+def resolve_kind(spec: PlotSpec, source: NcSource) -> str:
+    """若 spec.kind 为空或与数据不匹配，自动挑一个合适的图型。"""
+    kind = (spec.kind or "").strip().lower()
+    vi = source.variables.get(spec.variable)
+    if vi is None:
+        return kind or "map"
+    from ..detect import PLOT_OPTIONS
+    options = PLOT_OPTIONS.get(vi.kind, ["line"])
+    if kind and kind in options:
+        return kind
+    return options[0] if options else "line"
+
+
+def compute_range(data: FieldData, spec: PlotSpec) -> Tuple[float, float]:
+    """决定色标范围：用户指定 > 数据自带建议 > 稳健分位数。"""
+    vmin, vmax = spec.vmin, spec.vmax
+    if vmin is not None and vmax is not None:
+        return float(vmin), float(vmax)
+
+    hint = None
+    sr = data.attrs.get("display_min"), data.attrs.get("display_max")
+    if sr[0] is not None and sr[1] is not None:
+        try:
+            hint = (float(sr[0]), float(sr[1]))
+        except (TypeError, ValueError):
+            hint = None
+    if hint is None:
+        v = data.values
+        v = v[np.isfinite(v)]
+        if v.size:
+            lo, hi = float(np.percentile(v, 1)), float(np.percentile(v, 99))
+            if hi <= lo:
+                hi = lo + 1.0
+            hint = (lo, hi)
+        else:
+            hint = (0.0, 1.0)
+
+    if vmin is None:
+        vmin = hint[0]
+    if vmax is None:
+        vmax = hint[1]
+    if vmax <= vmin:
+        vmax = vmin + 1.0
+    return float(vmin), float(vmax)
+
+
+def make_cmap_norm(data: FieldData, spec: PlotSpec,
+                   palette_array=None) -> Tuple[Any, Any, Tuple[float, float]]:
+    vmin, vmax = compute_range(data, spec)
+    base = resolve_colormap(spec.cmap or "auto",
+                            palette_array=palette_array,
+                            table_path=spec.table_path,
+                            reverse=spec.reverse)
+    if spec.discrete and not spec.log:
+        cmap = binned(base, spec.nbins)
+    else:
+        cmap = base
+    norm = make_norm(vmin, vmax, spec.nbins, log=spec.log,
+                     center_zero=spec.center_zero, discrete=spec.discrete and not spec.log)
+    return cmap, norm, (vmin, vmax)
+
+
+def render(spec: PlotSpec, source: NcSource,
+           fig=None, ax=None) -> RenderResult:
+    """
+    唯一渲染入口。根据 spec.kind 分发到具体图型模块。
+    """
+    style.apply_theme(base_fontsize=spec.fontsize)
+
+    if not spec.variable:
+        # 用「主变量」启发式，而不是简单取第一个 ——
+        # 否则 L3 产品一打开就是 qual_sst（质量标记）而不是 sst。
+        primary = source.primary_field()
+        if primary is None:
+            raise ValueError("数据集中没有可制图的变量")
+        spec.variable = primary.name
+
+    kind = resolve_kind(spec, source)
+
+    if kind == "map":
+        from . import map_plot
+        return map_plot.render(spec, source, fig=fig, ax=ax)
+    if kind == "vector":
+        from . import vector
+        return vector.render(spec, source, fig=fig, ax=ax)
+    if kind == "hovmoller":
+        from . import hovmoller
+        return hovmoller.render(spec, source, fig=fig, ax=ax)
+    if kind == "section":
+        from . import section
+        return section.render(spec, source, fig=fig, ax=ax)
+    if kind == "zonal":
+        from . import line_plot
+        return line_plot.render_zonal(spec, source, fig=fig, ax=ax)
+    from . import line_plot
+    return line_plot.render(spec, source, fig=fig, ax=ax)
+
+
+# --------------------------------------------------------------------------
+# 公共工具（各图型模块共用）
+# --------------------------------------------------------------------------
+def get_palette_array(source: NcSource):
+    """取 nc 文件内嵌的 palette 变量（若有）。"""
+    for name in ("palette", "Palette", "pal"):
+        if name in source.ds.variables:
+            try:
+                arr = np.asarray(source.ds.variables[name][:])
+                if arr.ndim == 2 and arr.shape[0] == 3:
+                    return arr
+            except Exception:                           # noqa: BLE001
+                continue
+    return None
+
+
+def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
+                    ticks=None) -> Optional[Any]:
+    if not spec.show_colorbar or mappable is None:
+        return None
+    loc = spec.colorbar_location or "right"
+    orientation = "horizontal" if loc in ("top", "bottom") else "vertical"
+    kw = dict(orientation=orientation, pad=0.025, shrink=0.92,
+              extend="both", aspect=28 if orientation == "vertical" else 32)
+    if loc in ("left", "top"):
+        kw["location"] = loc
+    cbar = fig.colorbar(mappable, ax=ax, **kw)
+    cbar.ax.tick_params(labelsize=max(6.5, spec.fontsize - 1.2), length=2.5, width=0.6)
+    if spec.colorbar_ticks:
+        cbar.set_ticks(spec.colorbar_ticks)
+    lbl = spec.colorbar_label or label
+    if lbl:
+        cbar.set_label(lbl, fontsize=max(7.0, spec.fontsize - 0.5))
+    try:
+        cbar.outline.set_linewidth(0.6)
+        cbar.outline.set_edgecolor(style.COLORS["spine"])
+    except Exception:                                   # noqa: BLE001
+        pass
+    return cbar
+
+
+def stats_annotation(data: FieldData) -> str:
+    s = data.stats()
+    if not s.get("n"):
+        return "无有效数据"
+    return ("n=%d\nmin=%.4g\nmax=%.4g\nmean=%.4g\nstd=%.4g"
+            % (s["n"], s["min"], s["max"], s["mean"], s["std"]))
+
+
+def apply_labels(ax, spec: PlotSpec, data: Optional[FieldData] = None,
+                 default_xlabel: str = "", default_ylabel: str = "") -> None:
+    ax.set_xlabel(spec.xlabel or default_xlabel)
+    ax.set_ylabel(spec.ylabel or default_ylabel)
+    title = spec.title
+    if title is None and data is not None:
+        title = data.caption
+    if title:
+        ax.set_title(title, loc="left")
+    if spec.subtitle:
+        ax.text(0.0, 1.02, spec.subtitle, transform=ax.transAxes,
+                ha="left", va="bottom", fontsize=max(6.5, spec.fontsize - 1.5),
+                color=style.COLORS["fg_muted"])
+
+
+def make_figure(spec: PlotSpec):
+    figsize = tuple(spec.figsize) if spec.figsize else style.figure_preset(spec.preset)
+    return style.new_figure(figsize=figsize, dpi=spec.dpi)
+
+
+# --------------------------------------------------------------------------
+# 内部：序列化辅助
+# --------------------------------------------------------------------------
+def _clean(obj):
+    if isinstance(obj, dict):
+        return {k: _clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean(v) for v in obj]
+    if isinstance(obj, (np.floating,)):
+        return float(obj)
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
+def _ensure_ext(path: str, ext: str) -> str:
+    return path if path.lower().endswith(ext) else path + ext
+
+
+def _dump_yaml(data: dict, path: str) -> None:
+    try:
+        import yaml
+        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False,
+                              default_flow_style=False)
+    except Exception:                                   # noqa: BLE001
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)

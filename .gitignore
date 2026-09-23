@@ -1,0 +1,75 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# ---------- 虚拟环境 ----------
+.venv/
+venv/
+env/
+ENV/
+
+# ---------- 测试与覆盖率 ----------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- 编辑器 ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- 输出产物（这些可以被重新生成，不该进版本库）----------
+_smoke/
+_smoke_core.py
+_cli_test/
+figures/
+output/
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.webp
+!docs/**/*.png
+
+# 注：矢量图（pdf/svg）与绘图配置（yaml）**故意不忽略** ——
+# 出图配置与最终插图是需要被追溯的，应该进版本管理。
+
+# ---------- 数据 ----------
+*.nc
+*.nc4
+*.cdf
+*.grib
+*.grib2
+*.grb
+*.grb2
+*.hdf
+*.h5
+*.hdf5
+!tests/data/sample*.nc
+
+# ---------- 临时文件 ----------
+*.log
+*.tmp
+*.bak
+*.orig
+.DS_Store
+Thumbs.db
+
+# ---------- 会话与本地配置 ----------
+*.ncs.yaml
+.ncsight/
