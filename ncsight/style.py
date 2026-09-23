@@ -71,12 +71,29 @@ def available_cjk_font() -> Optional[str]:
     return None
 
 
+#: 记录上一次应用主题的参数，避免重复写全局 rcParams。
+#: 这不只是省时间 —— 渲染跑在工作线程里，而 rcParams 是**全局可变状态**，
+#: 每次渲染都去改它、主线程又在读它，理论上会打架。参数没变就直接返回，
+#: 实际运行中几乎不会真的在渲染时改到它。
+_APPLIED_KEY = None
+_CJK_FONT = None
+
+
 def apply_theme(base_fontsize: float = 9.0,
                 cjk_font: Optional[str] = None,
-                use_latex: bool = False) -> str:
+                use_latex: bool = False,
+                force: bool = False) -> Optional[str]:
     """
     应用白色简约主题。返回实际使用的中文字体名（可能为 None）。
+
+    幂等：相同参数重复调用会直接返回，不再改写全局 rcParams。
     """
+    global _APPLIED_KEY, _CJK_FONT
+
+    key = (round(float(base_fontsize), 2), cjk_font, bool(use_latex))
+    if not force and _APPLIED_KEY == key:
+        return _CJK_FONT
+
     font = cjk_font or available_cjk_font()
 
     params = {
@@ -164,6 +181,8 @@ def apply_theme(base_fontsize: float = 9.0,
         except Exception:                               # noqa: BLE001
             pass
 
+    _APPLIED_KEY = key
+    _CJK_FONT = font
     return font
 
 
@@ -203,11 +222,18 @@ def figure_preset(name: str):
 
 
 def new_figure(figsize=None, preset: str = "double", dpi: int = 150):
-    """建一个符合主题的白底 Figure。"""
+    """
+    建一个符合主题的白底 Figure。
+
+    注意：这里刻意用 `matplotlib.figure.Figure` 而不是 `plt.figure()`。
+    pyplot 维护着一份全局的 Figure 注册表，**不是线程安全的**；
+    而本软件会把渲染放到工作线程里跑（否则界面会卡死），
+    所以在工作线程里绝不能碰 pyplot。直接构造 Figure 既安全又干净。
+    """
+    from matplotlib.figure import Figure
     if figsize is None:
         figsize = figure_preset(preset)
-    fig = plt.figure(figsize=figsize, dpi=dpi, facecolor=COLORS["bg"])
-    return fig
+    return Figure(figsize=figsize, dpi=dpi, facecolor=COLORS["bg"])
 
 
 def tidy_axes(ax, grid: bool = False, box: bool = False):

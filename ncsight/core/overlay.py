@@ -19,7 +19,7 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Natural Earth 图层名 → 中文说明
+#: Natural Earth 图层名 → 中文说明
 FEATURE_CATALOG: List[Tuple[str, str]] = [
     ("coastline", "海岸线"),
     ("land", "陆地"),
@@ -150,6 +150,91 @@ def _add_shapefile_cartopy(ax, path: str, color: str, width: float) -> bool:
 _plain_cache = {}
 
 
+def natural_earth_segments(resolution: str, category: str, name: str):
+    """
+    读一个 Natural Earth 图层，缓存成 [(N,2) 坐标数组]。
+
+    两种渲染路径共用同一份缓存：等距圆柱走 `add_overlays_plain`，
+    投影图走 `add_overlays_projected`。避免重复读 shapefile。
+    """
+    key = (resolution, category, name)
+    segs = _plain_cache.get(key)
+    if segs is not None:
+        return segs
+
+    segs = []
+    try:
+        from cartopy.io import shapereader
+        shp = shapereader.natural_earth(resolution=resolution,
+                                        category=category, name=name)
+        for geom in shapereader.Reader(shp).geometries():
+            for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
+                try:
+                    xs, ys = part.xy
+                except Exception:                       # noqa: BLE001
+                    continue
+                if len(xs) > 1:
+                    segs.append(np.column_stack([np.asarray(xs),
+                                                 np.asarray(ys)]))
+    except Exception:                                   # noqa: BLE001
+        segs = []
+    _plain_cache[key] = segs
+    return segs
+
+
+def add_overlays_projected(ax, spec: OverlaySpec, src_crs) -> None:
+    """
+    给投影图（cartopy GeoAxes）叠加底图。
+
+    **为什么不用 `ax.coastlines()`**：cartopy 的 FeatureArtist 是在**每次绘制时**
+    才去读几何体、做投影和裁剪的 —— 这一步跑在 GUI 主线程上，
+    实测会让界面卡顿近一秒。这里改成预先读好折线、装进一个 LineCollection，
+    交给 matplotlib 的常规变换链路，绘制开销降到几乎可以忽略。
+    """
+    from matplotlib.collections import LineCollection
+
+    layers = []
+    if spec.coastline:
+        layers.append(("physical", "coastline", spec.line_width, spec.line_color))
+    if spec.borders:
+        layers.append(("cultural", "admin_0_boundary_lines_land",
+                       spec.line_width * 0.8, spec.line_color))
+    if spec.lakes:
+        layers.append(("physical", "lakes", spec.line_width * 0.7, spec.line_color))
+    if spec.rivers:
+        layers.append(("physical", "rivers_lake_centerlines",
+                       spec.line_width * 0.6, "#6b7280"))
+
+    for category, name, width, color in layers:
+        segs = natural_earth_segments(spec.resolution, category, name)
+        if not segs:
+            continue
+        ax.add_collection(LineCollection(
+            segs, colors=color, linewidths=width, capstyle="round",
+            transform=src_crs, zorder=6))
+
+    if spec.shapefile:
+        try:
+            from cartopy.io import shapereader
+            polys = []
+            for geom in shapereader.Reader(spec.shapefile).geometries():
+                for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
+                    try:
+                        xs, ys = part.xy
+                    except Exception:                   # noqa: BLE001
+                        continue
+                    if len(xs) > 1:
+                        polys.append(np.column_stack([np.asarray(xs),
+                                                      np.asarray(ys)]))
+            if polys:
+                ax.add_collection(LineCollection(
+                    polys, colors=spec.shapefile_color,
+                    linewidths=spec.shapefile_width,
+                    transform=src_crs, zorder=7))
+        except Exception:                               # noqa: BLE001
+            pass
+
+
 def add_overlays_plain(ax, spec: OverlaySpec) -> None:
     """
     在普通 matplotlib Axes 上画海岸线。用于等距圆柱投影的快速路径。
@@ -190,25 +275,45 @@ def add_overlays_plain(ax, spec: OverlaySpec) -> None:
                         except Exception:               # noqa: BLE001
                             continue
                         if len(xs) > 1:
-                            segs.append((np.asarray(xs), np.asarray(ys)))
+                            segs.append(np.column_stack([np.asarray(xs),
+                                                         np.asarray(ys)]))
             except Exception:                           # noqa: BLE001
                 segs = []
             _plain_cache[key] = segs
-        for xs, ys in segs:
-            ax.plot(xs, ys, color=color, linewidth=width,
-                    solid_capstyle="round", zorder=6)
+        if not segs:
+            continue
+        # ★ 用 LineCollection 一次画完，而不是每条折线一个 ax.plot ★
+        # 110m 海岸线有一千多条线段；逐条 plot 会产生上千个 Line2D 对象，
+        # 每次重绘都要逐个走一遍绘制流程 —— 实测能占掉近一秒的界面卡顿。
+        # 合并成一个集合之后，重绘几乎免费。
+        try:
+            from matplotlib.collections import LineCollection
+            ax.add_collection(LineCollection(
+                segs, colors=color, linewidths=width,
+                capstyle="round", zorder=6))
+        except Exception:                               # noqa: BLE001
+            for pts in segs:
+                ax.plot(pts[:, 0], pts[:, 1], color=color, linewidth=width,
+                        solid_capstyle="round", zorder=6)
 
     if spec.shapefile:
         try:
             reader = shapereader.Reader(spec.shapefile)
+            polys = []
             for geom in reader.geometries():
                 for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
                     try:
                         xs, ys = part.xy
                     except Exception:                   # noqa: BLE001
                         continue
-                    ax.plot(xs, ys, color=spec.shapefile_color,
-                            linewidth=spec.shapefile_width, zorder=7)
+                    if len(xs) > 1:
+                        polys.append(np.column_stack([np.asarray(xs),
+                                                      np.asarray(ys)]))
+            if polys:
+                from matplotlib.collections import LineCollection
+                ax.add_collection(LineCollection(
+                    polys, colors=spec.shapefile_color,
+                    linewidths=spec.shapefile_width, zorder=7))
         except Exception:                               # noqa: BLE001
             pass
 

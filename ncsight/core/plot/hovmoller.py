@@ -13,7 +13,7 @@ import numpy as np
 from ncsight import style
 from ..detect import AxisRole
 from .base import (PlotSpec, RenderResult, apply_labels, attach_colorbar,
-                   get_palette_array, make_cmap_norm, make_figure,
+                   get_palette_array, make_cmap_norm, make_figure, prepare_field,
                    stats_annotation)
 
 
@@ -24,6 +24,7 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
 
     palette = get_palette_array(source)
     cmap, norm, (vmin, vmax) = make_cmap_norm(fd, spec, palette)
+    fd = prepare_field(fd, spec)   # 屏幕降采样（范围已算完，不受影响）
 
     if fig is None:
         fig = make_figure(spec)

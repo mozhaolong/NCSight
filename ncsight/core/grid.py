@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -23,35 +24,63 @@ from .reader import FieldData
 MAX_PROJECT_CELLS = 1_500_000
 
 
+def coarsen_strides(ny: int, nx: int, max_cells: int) -> Tuple[int, int]:
+    """
+    算出一对行列抽样步长，使抽样后的格点数**尽量贴近但不超出** max_cells。
+
+    为什么不沿用「反复折半」的老做法：那是按 2 的幂次跳，
+    目标 50 万格点时 3732 万会被一路折到 14.6 万（差 3.4 倍），
+    白白丢掉细节。按步长算可以得到 46 万，同样快但清楚得多。
+    """
+    if max_cells <= 0 or ny * nx <= max_cells:
+        return 1, 1
+
+    s = max(1, int(math.ceil(math.sqrt((ny * nx) / float(max_cells)))))
+    limit = max(1, max(ny, nx))
+    while s <= limit:
+        cy = (ny + s - 1) // s
+        cx = (nx + s - 1) // s
+        if cy * cx <= max_cells:
+            return s, s
+        s += 1
+    return s, s
+
+
 def coarsen_array(arr: np.ndarray, max_cells: int = MAX_PROJECT_CELLS) -> np.ndarray:
-    """按 2 的幂次步长抽样，直到格点数不超过 max_cells。"""
-    out = arr
-    while out.ndim >= 2 and out.shape[0] * out.shape[1] > max_cells:
-        out = out[::2, ::2]
-    return out
+    """按算出的步长抽样，直到格点数不超过 max_cells。"""
+    if arr.ndim < 2:
+        return arr
+    sy, sx = coarsen_strides(arr.shape[0], arr.shape[1], max_cells)
+    if (sy, sx) == (1, 1):
+        return arr
+    return arr[::sy, ::sx]
 
 
 def coarsen_axis(axis: np.ndarray, n_target: int) -> np.ndarray:
-    if axis is None or axis.size <= n_target:
+    """按目标长度对一维坐标抽样（保留首元素，末尾可能少一格）。"""
+    if axis is None or axis.size <= n_target or n_target <= 0:
         return axis
-    step = max(1, axis.size // n_target)
+    step = max(1, int(math.ceil(axis.size / float(n_target))))
     return axis[::step]
 
 
 def coarsen_field(fd: FieldData, max_cells: int = MAX_PROJECT_CELLS) -> FieldData:
-    """对二维场做整体降采样，x/y 同步抽样。"""
+    """
+    对二维场做整体降采样，x/y 用**同一个步长**抽样，
+    保证抽样后「数据形状」与「坐标长度」严格一致（pcolormesh 的硬要求）。
+    """
     ny, nx = fd.values.shape
-    if ny * nx <= max_cells:
+    if max_cells <= 0 or ny * nx <= max_cells:
         return fd
-    vals = coarsen_array(fd.values, max_cells)
-    ty, tx = vals.shape
-    x = coarsen_axis(fd.x, tx) if fd.x is not None else None
-    y = coarsen_axis(fd.y, ty) if fd.y is not None else None
-    # 保证长度严格对齐（避免 pcolormesh 维度不匹配）
-    if x is not None and x.size != tx:
-        x = np.linspace(fd.x[0], fd.x[-1], tx)
-    if y is not None and y.size != ty:
-        y = np.linspace(fd.y[0], fd.y[-1], ty)
+
+    sy, sx = coarsen_strides(ny, nx, max_cells)
+    if (sy, sx) == (1, 1):
+        return fd
+
+    vals = fd.values[::sy, ::sx]
+    x = fd.x[::sx] if fd.x is not None and fd.x.ndim == 1 else fd.x
+    y = fd.y[::sy] if fd.y is not None and fd.y.ndim == 1 else fd.y
+
     return FieldData(
         name=fd.name, values=vals, x=x, y=y,
         x_name=fd.x_name, y_name=fd.y_name,

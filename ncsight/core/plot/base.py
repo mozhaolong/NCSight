@@ -105,6 +105,17 @@ class PlotSpec:
     contour_labels: bool = True
     max_cells: int = 1_500_000              # 投影前的降采样上限
 
+    # ---------- 性能 ----------
+    #: 屏幕显示的格点上限（0 = 不限制，用全分辨率）。
+    #:
+    #: ★ 这是交互流畅与否的关键 ★
+    #: 实测：一张 4320x8640 的全球场有 3732 万个格点，光 pcolormesh 建网格就要
+    #: **13.4 秒**；降到 58 万格点只要 **0.25 秒**（53 倍）。而屏幕上根本画不出
+    #: 那么细的细节 —— 一个 850x500 的画布只有 42 万个像素。
+    #: 所以界面渲染时把它设成「画布像素数」，而导出/命令行保持 0（全分辨率），
+    #: 做到「屏幕快、导出真」。
+    screen_cells: int = 0
+
     # ---------- 矢量场 ----------
     vector_variable: str = ""
     vector_step: int = 18
@@ -326,6 +337,30 @@ def get_palette_array(source: NcSource):
             except Exception:                           # noqa: BLE001
                 continue
     return None
+
+
+def prepare_field(fd: FieldData, spec: PlotSpec) -> FieldData:
+    """
+    出图前的数据准备：按 `screen_cells` 做屏幕降采样。
+
+    只在 screen_cells > 0 时生效（GUI 会把它设成画布像素数）；
+    命令行与导出保持 0，因此拿到的是全分辨率结果。
+    """
+    limit = int(spec.screen_cells or 0)
+    if limit <= 0:
+        return fd
+    try:
+        ny, nx = fd.values.shape
+    except (AttributeError, ValueError):
+        return fd
+    # 只处理真正的二维平面。折线/剖面这类数据在内部是 (1, N) 或 (N, 1)，
+    # 对它们抽样会把点丢掉（曲线会变形），必须跳过。
+    if ny <= 1 or nx <= 1:
+        return fd
+    if ny * nx <= limit:
+        return fd
+    from ..grid import coarsen_field
+    return coarsen_field(fd, limit)
 
 
 def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",

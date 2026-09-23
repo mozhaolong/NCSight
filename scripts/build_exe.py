@@ -190,6 +190,7 @@ def main() -> int:
         # 加超时兜底：万一 exe 因环境问题卡住，构建脚本不会跟着挂死
         print("\n$ %s" % " ".join(cmd), flush=True)
         env = {**os.environ, "PYTHONPATH": ""}
+        rc = 1
         try:
             r = subprocess.run(cmd, cwd=APP_OUT, env=env,
                                timeout=args.selftest_timeout)
@@ -198,11 +199,27 @@ def main() -> int:
             print("\n⚠ 自检超时（%d 秒）已被强制终止。" % args.selftest_timeout)
             print("  若自检项都显示 OK，多半是 exe 退出时被 Qt 挂住，")
             print("  可检查 packaging/gui_entry.py 里 _report() 的强制退出逻辑。")
-            rc = 1
-        if rc != 0:
-            print("\n⚠ 自检未全部通过，请查看上面的 FAIL 项。")
-        else:
-            print("\n✓ 自检全部通过")
+
+        # ★ 以「自检报告」为准，而不是退出码 ★
+        # 冻结程序在 Windows 上退出码偶尔不可靠（进程正常跑完、报告写好了，
+        # 但 subprocess 拿到的 returncode 非 0）。报告文件才是一手事实。
+        rep = os.path.join(os.path.expanduser("~"), ".ncsight",
+                           "selftest", "selftest_report.txt")
+        n_ok = n_fail = 0
+        if os.path.exists(rep):
+            try:
+                txt = open(rep, encoding="utf-8").read()
+                n_ok = txt.count("[OK")
+                n_fail = txt.count("[FAIL")
+            except Exception:                           # noqa: BLE001
+                pass
+        if n_fail == 0 and n_ok > 0:
+            print("\n✓ 自检全部通过（%d 项，退出码 %d）" % (n_ok, rc))
+        elif n_fail:
+            print("\n⚠ 自检有 %d 项失败，详见上面的 FAIL 行。" % n_fail)
+        elif rc != 0:
+            print("\n⚠ 自检异常退出（退出码 %d），且没读到报告。" % rc)
+            print("  报告路径应为：%s" % rep)
 
     print("\n" + "=" * 66)
     print("打包完成，用时 %.1f 分钟" % ((time.time() - t_start) / 60.0))

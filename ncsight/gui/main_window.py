@@ -40,6 +40,7 @@ from ..version import APP_NAME, APP_NAME_CN, version_info, version_string
 from . import dialogs, icons
 from .panels import CONTROL_PANEL_CLASSES, SourcePanel, scrollable
 from .plot_view import MODES, PlotView
+from .render_worker import RenderService
 from .theme import UI
 
 
@@ -60,6 +61,14 @@ class MainWindow(QMainWindow):
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(120)
         self._render_timer.timeout.connect(self._do_render)
+
+        # 渲染跑在独立线程：界面永不冻结（原因见 render_worker.py 的注释）
+        self._render_seq = 0            # 请求序号，用于丢弃过期结果
+        self._cursor_busy = False
+        self._export_pending = None     # 正在等待「全分辨率重绘后再导出」
+        self.renderer = RenderService(self)
+        self.renderer.done.connect(self._on_render_done)
+        self.renderer.busyChanged.connect(self._on_render_busy)
 
         self._build_ui()
         self._build_menus()
@@ -380,27 +389,79 @@ class MainWindow(QMainWindow):
         return spec
 
     def _do_render(self) -> None:
+        """
+        提交一次渲染请求。
+
+        ★ 这里是卡顿的根治点 ★
+        原来是在这里直接调用 core.render()，而一张全球 4320x8640 的场
+        光建网格就要 13.4 秒 —— 全部堵在 Qt 主线程上，界面完全无响应。
+
+        现在做两件事：
+          1. 按画布像素数降采样（screen_cells），13.4 秒 → 0.25 秒；
+             屏幕上根本画不出比像素更细的细节，不损失观感。
+          2. 把渲染丢到工作线程，主线程立刻返回，界面始终可交互。
+        """
         if self._source is None:
             return
         spec = self._collect_spec()
-        fig = self.plot_view.prepare()
+        spec = spec.clone(screen_cells=self._screen_cells())
+        self._render_seq += 1
+        self.renderer.submit(self._render_seq, self._source.path, spec)
+
+    def _screen_cells(self) -> int:
+        """
+        屏幕渲染的格点上限 ≈ 0.8 × 画布像素数。
+
+        「每格点约 1.25 个屏幕像素」是刻意的取舍：屏幕上看不出更细的差别，
+        但格点数直接决定建网格与重绘的耗时。实测 908 万档降到 60 万档，
+        建网格从 13.4 秒到 0.2 秒，重绘也会跟着快一截。
+
+        下限 25 万：窗口刚创建、布局还没完成时画布尺寸可能只有几十像素，
+        照着算会得到一张过分粗糙的图。
+        """
+        w, h = self.plot_view.canvas_size()
+        return max(250_000, int(w * h * 0.8))
+
+    def _on_render_busy(self, busy: bool) -> None:
+        if busy:
+            self.hint_label.setText("正在渲染…")
         try:
-            res = render(spec, self._source, fig=fig, ax=None)
-        except Exception as exc:                        # noqa: BLE001
-            msg = "%s: %s" % (type(exc).__name__, exc)
-            self.hint_label.setText("渲染失败：%s" % msg)
-            if msg != self._last_error:
-                self._last_error = msg
-                traceback.print_exc()
+            if busy and not self._cursor_busy:
+                QApplication.setOverrideCursor(Qt.BusyCursor)
+                self._cursor_busy = True
+            elif not busy and self._cursor_busy:
+                QApplication.restoreOverrideCursor()
+                self._cursor_busy = False
+        except Exception:                               # noqa: BLE001
+            self._cursor_busy = False
+
+    def _on_render_done(self, req_id: int, result, error: str) -> None:
+        # 过期结果（期间用户又改了参数）直接丢弃，避免画面来回跳
+        if req_id != self._render_seq:
             return
+
+        if error:
+            self._last_error = error
+            first = error.splitlines()[0] if error else "未知错误"
+            self.hint_label.setText("渲染失败：%s" % first)
+            print(error)
+            self._export_pending = None
+            return
+
         self._last_error = ""
-        self.plot_view.finished(res)
-        d = res.data
+
+        # 这次渲染是不是为了「导出全分辨率图」？
+        if self._export_pending is not None:
+            job, self._export_pending = self._export_pending, None
+            self._save_export(result, job)
+            return
+
+        self.plot_view.adopt(result)
+        d = result.data
         if d is not None:
-            # 自动模式下把实际生效的色标范围回显到输入框（只显示，不改 spec）
             try:
                 from ..core.plot.base import compute_range
-                lo, hi = compute_range(d, spec)
+                lo, hi = compute_range(d, self._collect_spec())
                 for p in self._panels:
                     if hasattr(p, "set_effective_range"):
                         p.set_effective_range(lo, hi)
@@ -410,8 +471,9 @@ class MainWindow(QMainWindow):
             s = d.stats()
             self.hint_label.setText(
                 "%s · %s  |  n=%s  min=%.4g  max=%.4g  mean=%.4g"
-                % (spec.kind, d.name, s.get("n", 0), s.get("min", 0),
+                % (result.spec.kind, d.name, s.get("n", 0), s.get("min", 0),
                    s.get("max", 0), s.get("mean", 0)))
+
 
     def _on_panel_changed(self) -> None:
         # 分析面板的「快捷按钮」不改 spec，而是触发一次动作
@@ -519,13 +581,30 @@ class MainWindow(QMainWindow):
         if dlg.exec() != dlg.Accepted:
             return
         v = dlg.values()
+
+        # ★ 不能直接保存屏幕上那张 ★
+        # 屏幕渲染是按画布像素降采样过的（不这么做交互就会卡死十几秒），
+        # 直接存下来等于丢细节。这里用全分辨率（screen_cells=0）重新渲染一遍
+        # 再保存 —— 「屏幕快、导出真」。
+        spec = self._collect_spec().clone(screen_cells=0, dpi=int(v["dpi"]))
+        self._export_pending = (v, spec)
+        self._render_seq += 1
+        self.hint_label.setText("正在按全分辨率渲染，请稍候…")
+        self.renderer.submit(self._render_seq, self._source.path, spec)
+
+    def _save_export(self, result, job: dict) -> None:
         try:
             from ..core.export import save_figure
-            path = save_figure(self.plot_view.figure, v["path"],
-                               fmt=v["format"], dpi=v["dpi"],
-                               transparent=bool(v["transparent"]))
+            path = save_figure(result.fig, job["path"], fmt=job["format"],
+                               dpi=int(job["dpi"]),
+                               transparent=bool(job["transparent"]))
+            d = result.data
+            n = d.values.size if d is not None else 0
             self.hint_label.setText("已导出 %s" % path)
-            self._info("导出成功", "图像已保存到：\n%s" % path, icon="info")
+            self._info("导出成功",
+                       "图像已保存到：\n%s\n\n本次为全分辨率渲染（%s 个格点），"
+                       "不是屏幕上的降采样预览。" % (path, format(n, ",")),
+                       icon="info")
         except Exception as exc:                        # noqa: BLE001
             self._error("导出失败", str(exc))
 
@@ -892,10 +971,13 @@ class MainWindow(QMainWindow):
         try:
             g = self.geometry()
             self._prefs["window"] = {"w": g.width(), "h": g.height()}
-            for p in self._panels:
-                if hasattr(p, "preset_combo"):
-                    pass
             save_prefs(self._prefs)
+            # 先停渲染线程（它会 close 掉工作线程自己持有的数据集句柄），
+            # 再关主线程的数据集
+            try:
+                self.renderer.shutdown()
+            except Exception:                           # noqa: BLE001
+                pass
             if self._source is not None:
                 self._source.close()
         except Exception:                               # noqa: BLE001

@@ -45,6 +45,10 @@ htmlcov/
 _smoke/
 _smoke_core.py
 _smoke_gui.py
+_smoke_responsive.py
+_resp_out.txt
+_pytest_out.txt
+_perf_probe.py
 _cli_test/
 figures/
 output/

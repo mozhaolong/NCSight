@@ -88,7 +88,8 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
                 gl.top_labels = gl.right_labels = False
             except Exception:                           # noqa: BLE001
                 pass
-        mappable = ax.collections[-1] if ax.collections else None
+        # 同理：显式持有矢量层，不要用 collections[-1] 猜
+        mappable = _quiver(ax, fd_c, v_c, spec, transform=ccrs.PlateCarree())
     else:
         if fig is None:
             fig = make_figure(spec)
@@ -133,6 +134,5 @@ def _quiver(ax, u_fd, v_fd, spec: PlotSpec, transform=None):
     if spec.vector_scale:
         kw["scale"] = spec.vector_scale
     else:
-        ax.quiver(X, Y, u, v, **kw)
-        return
-    ax.quiver(X, Y, u, v, **kw)
+        kw["scale_units"] = "xy"
+    return ax.quiver(X, Y, u, v, **kw)

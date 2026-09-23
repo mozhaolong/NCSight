@@ -57,35 +57,87 @@ class PlotView(QWidget):
         self._pan_limits = None
         self._has_plot = False
 
-        self.figure = Figure(figsize=(7, 4), dpi=110, facecolor="#ffffff")
-        self.canvas = FigureCanvas(self.figure)
+        self._figure = Figure(figsize=(7, 4), dpi=110, facecolor="#ffffff")
+        self.canvas = FigureCanvas(self._figure)
         self.canvas.setStyleSheet("background:#ffffff;")
-        self.canvas.mpl_connect("motion_notify_event", self._on_motion)
-        self.canvas.mpl_connect("button_press_event", self._on_press)
-        self.canvas.mpl_connect("button_release_event", self._on_release)
-        self.canvas.mpl_connect("axes_leave_event", lambda _e: self.coordsChanged.emit(""))
+        self._connect_canvas(self.canvas)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        self._lay = lay
         lay.addWidget(self.canvas)
+
+    # ------------------------------------------------------------------
+    #: 当前 Figure（异步渲染时会整体替换）
+    @property
+    def figure(self) -> Figure:
+        return self._figure
+
+    def canvas_size(self):
+        """画布像素尺寸 —— 用来决定屏幕渲染的降采样上限。"""
+        try:
+            sz = self.canvas.size()
+            return max(1, sz.width()), max(1, sz.height())
+        except Exception:                               # noqa: BLE001
+            return 800, 500
 
     # ------------------------------------------------------------------
     # 渲染接口（主窗口调用）
     # ------------------------------------------------------------------
     def prepare(self) -> Figure:
-        """渲染前清空 Figure 并返回它，交给 core 的渲染器使用。"""
+        """
+        同步渲染路径用：清空当前 Figure 并返回它。
+        （异步渲染不经过这里，见 adopt()。）
+        """
         self._selector = None
         self.figure.clear()
         self.figure.set_facecolor("#ffffff")
         return self.figure
 
-    def finished(self, result) -> None:
-        """渲染完成后接管坐标轴与数据。"""
+    def adopt(self, result) -> None:
+        """
+        接管一份渲染结果。
+
+        **这是异步渲染的关键**：Figure 是在工作线程里用非 pyplot 的方式建出来的，
+        这里把它接到主线程的 Qt 画布上。
+
+        换 Figure 时无法「就地替换」——FigureCanvasQTAgg 内部缓存着针对某个
+        Figure 尺寸的渲染器，直接改 `canvas.figure` 会留下脏状态。所以干脆
+        重建一个画布控件（几十毫秒，相对渲染开销可忽略），旧的那个 deleteLater。
+        """
+        fig = result.fig
+        if fig is not self._figure:
+            self._swap_canvas(fig)
         self._install_selector(result.ax)
         self._data = result.data
         self._has_plot = True
         self.canvas.draw_idle()
+
+    #: 兼容同步渲染路径的旧名字
+    finished = adopt
+
+    def _swap_canvas(self, fig) -> None:
+        old = self.canvas
+        self._lay.removeWidget(old)
+        old.setParent(None)
+        old.deleteLater()
+
+        canvas = FigureCanvas(fig)
+        canvas.setStyleSheet("background:#ffffff;")
+        self._connect_canvas(canvas)
+        self._lay.addWidget(canvas)
+
+        self.canvas = canvas
+        self._figure = fig
+        self._selector = None
+
+    def _connect_canvas(self, canvas) -> None:
+        canvas.mpl_connect("motion_notify_event", self._on_motion)
+        canvas.mpl_connect("button_press_event", self._on_press)
+        canvas.mpl_connect("button_release_event", self._on_release)
+        canvas.mpl_connect("axes_leave_event",
+                           lambda _e: self.coordsChanged.emit(""))
 
     def clear(self) -> None:
         self.figure.clear()

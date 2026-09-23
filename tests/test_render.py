@@ -95,6 +95,45 @@ class TestMaskIntegration:
         assert r.data.valid_count > 0
 
 
+class TestColorbarMappable:
+    """
+    色标必须绑定到**数据网格**，不能靠 `ax.collections[-1]` 去猜。
+
+    这里守着一个真实踩过的坑：投影渲染路径原本写的是
+    `mappable = ax.collections[-1]`。后来底图叠加改成用 add_collection 画，
+    最后一个 collection 就变成了海岸线 —— 色标于是按海岸线的 0~1 归一化，
+    表现是「色标范围显示 0.0–1.0」，而且图看着还挺正常，极难发现。
+    """
+
+    def test_投影图的色标取自数据范围(self, source):
+        spec = PlotSpec(variable="sst", kind="map", projection="Robinson",
+                        preset="single")
+        res = _render_ok(spec, source)
+        assert res.mappable is not None
+        norm = getattr(res.mappable, "norm", None)
+        assert norm is not None
+        # 测试数据的 display_min/max = (-2, 45)，色标应该是这个范围
+        assert norm.vmax > 5.0, "色标上限只有 %.3g，说明取到了底图对象" % norm.vmax
+        assert norm.vmin < 5.0
+
+    def test_等距圆柱同样取自数据范围(self, source):
+        spec = PlotSpec(variable="sst", kind="map", projection="PlateCarree",
+                        preset="single")
+        res = _render_ok(spec, source)
+        assert res.mappable.norm.vmax > 5.0
+
+    def test_叠加底图不会污染色标(self, source):
+        """开了海岸线/国界之后色标范围仍应不变。"""
+        spec = PlotSpec(variable="sst", kind="map", projection="Robinson",
+                        preset="single")
+        spec.overlays.coastline = True
+        spec.overlays.borders = True
+        res = _render_ok(spec, source)
+        assert res.mappable.norm.vmax > 5.0
+        # 而且底图确实画上去了（collections 不止一个）
+        assert len(res.ax.collections) >= 2
+
+
 class TestTheme:
     def test_中文字体被设置(self):
         from ncsight import style
