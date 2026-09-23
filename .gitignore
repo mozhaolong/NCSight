@@ -35,6 +35,7 @@ htmlcov/
 # ---------- 输出产物（这些可以被重新生成，不该进版本库）----------
 _smoke/
 _smoke_core.py
+_smoke_gui.py
 _cli_test/
 figures/
 output/

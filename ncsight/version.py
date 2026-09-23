@@ -12,7 +12,7 @@ NCSight 版本信息的唯一来源（single source of truth）。
   PATCH  向后兼容的缺陷修复
 """
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 # 发布阶段：dev / alpha / beta / rc / stable
 __stage__ = "dev"
@@ -27,7 +27,7 @@ APP_AUTHOR = "NCSight Contributors"
 APP_LICENSE = "MIT"
 
 # 对应 Panoply 拆解报告里的里程碑
-MILESTONE = "M1 · 最小可用内核与命令行"
+MILESTONE = "M3 · 科研增强"
 
 
 def version_string() -> str:
