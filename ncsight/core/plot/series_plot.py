@@ -127,25 +127,31 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
                 lines.append("  %s：%s" % (k, v))
             lines.append("")
     lines += _meta_lines(ts, spec)
-    if lines:
-        main.text(0.012, -0.14 if len(axes) > 1 else -0.30,
-                  "\n".join(lines[:26]),
-                  transform=main.transAxes, va="top", ha="left",
-                  fontsize=(spec.fontsize or 9.0) * 0.86,
-                  color=_c("text_muted", "#6b7280"),
-                  linespacing=1.45,
-                  bbox=dict(boxstyle="round,pad=0.5", facecolor="#f8fafc",
-                            edgecolor="#e2e8f0", linewidth=0.7))
+    lines = lines[:34]
 
-    title = spec.title
+    # 统计表放在**图下方单独留出的空白区**，而不是贴着坐标轴往下写 ——
+    # 用 transAxes 的负坐标写会直接压到下一个面板上（踩过）。
+    if lines:
+        reserve = min(0.46, 0.055 + 0.0165 * len(lines))
+    else:
+        reserve = 0.06
+    fig.subplots_adjust(
+        left=0.105, right=0.975,
+        top=0.945 if (spec.title or ts.caption()) else 0.975,
+        bottom=max(0.09, reserve),
+        hspace=0.30 if nrows > 1 else 0.2)
+    if lines:
+        fig.text(0.012, reserve - 0.02, "\n".join(lines),
+                 va="top", ha="left",
+                 fontsize=(spec.fontsize or 9.0) * 0.82,
+                 color=_c("text_muted", "#6b7280"), linespacing=1.4,
+                 bbox=dict(boxstyle="round,pad=0.45", facecolor="#f8fafc",
+                           edgecolor="#e2e8f0", linewidth=0.7))
+
+    title = spec.title or ts.caption()
     if title:
         fig.suptitle(title, fontsize=(spec.fontsize or 9.0) + 2.5,
-                     color=_c("text", "#111827"), y=0.995 if nrows > 1 else 0.985)
-    else:
-        fig.suptitle(ts.caption(), fontsize=(spec.fontsize or 9.0) + 2.5,
-                     color=_c("text", "#111827"), y=0.995 if nrows > 1 else 0.985)
-
-    fig.tight_layout(rect=(0, 0.02, 1, 0.955 if title or ts.caption() else 0.995))
+                     color=_c("text", "#111827"), y=0.992)
     return RenderResult(fig=fig, ax=main, spec=spec, data=None,
                         mappable=None, series=ts, indicators=inds)
 
@@ -186,7 +192,19 @@ def _draw_series(ax, ts: TimeSeries, overlays, spec: PlotSpec) -> None:
                           edgecolor="#e2e8f0", linewidth=0.7, alpha=0.94),
                 zorder=8)
 
-    ax.set_ylabel(ts.caption(), color=_c("fg", "#111827"), fontsize=(spec.fontsize or 9.0))
+    ax.set_ylabel(ts.caption(), color=_c("fg", "#111827"),
+                  fontsize=(spec.fontsize or 9.0))
+
+    # ★ 明确按数据定轴范围 ★
+    # 不这么做的话，「色标」面板残留的 vmin/vmax 会经 _collect_spec 传进来，
+    # 把时序图纵轴拉到 -10~25 这种范围，曲线被压成一条带（踩过）。
+    v = y[np.isfinite(y)]
+    if v.size:
+        lo, hi = float(np.min(v)), float(np.max(v))
+        pad = 0.08 * (hi - lo) if hi > lo else max(1.0, abs(lo) * 0.1)
+        ax.set_ylim(lo - pad, hi + pad)
+    if len(x):
+        ax.set_xlim(x.min(), x.max())
     ax.grid(True, color=_c("grid", "#e5e7eb"), linewidth=0.55, alpha=0.9)
     ax.set_axisbelow(True)
     ax.tick_params(labelsize=(spec.fontsize or 9.0) * 0.9,

@@ -56,6 +56,7 @@ class MainWindow(QMainWindow):
         self._spec = PlotSpec()
         self._last_error = ""
         self._panels: List = []
+        self._datasets: List[str] = []          # 已加载的全部数据集（时序也用它）
         self._series_paths: List[str] = []      # 时序分析用的文件集合
         self._series_panel = None
 
@@ -94,6 +95,11 @@ class MainWindow(QMainWindow):
         self.source_panel.setMinimumWidth(210)
         self.source_panel.variableSelected.connect(self._on_variable_selected)
         self.source_panel.plotRequested.connect(self._on_plot_requested)
+        # 数据集列表（多文件）—— 批量分析的入口
+        self.source_panel.openFilesRequested.connect(self.open_file)
+        self.source_panel.openDirRequested.connect(self.open_folder)
+        self.source_panel.datasetActivated.connect(self._on_dataset_activated)
+        self.source_panel.datasetsRemoved.connect(self._on_datasets_removed)
 
         # 中：画布
         self.plot_view = PlotView()
@@ -124,8 +130,12 @@ class MainWindow(QMainWindow):
             panel.changed.connect(self._on_panel_changed)
             # 时序面板有额外的 runSeries 信号，就地接上最稳 ——
             # 放到循环外面用 findChildren 找，时机上容易踩空。
-            if hasattr(panel, "runSeries"):
+            # ★ 用面板**独有**的属性判断 ★
+            # runSeries 定义在 PanelBase 上，所有面板都有，用它判断会误伤。
+            if hasattr(panel, "addFilesRequested"):
                 panel.runSeries.connect(self._on_run_series)
+                panel.addFilesRequested.connect(self.open_file)
+                panel.addDirRequested.connect(self.open_folder)
                 self._series_panel = panel
             self._panels.append(panel)
             il.addWidget(panel)
@@ -149,7 +159,8 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
 
         m = mb.addMenu("文件(&F)")
-        self._act(m, "打开数据集…", self.open_file, QKeySequence.Open)
+        self._act(m, "打开数据集…（可多选）", self.open_file, QKeySequence.Open)
+        self._act(m, "打开文件夹（批量加入 nc）…", self.open_folder)
         self._act(m, "打开最近的数据", self._reopen_last)
         m.addSeparator()
         self._act(m, "保存图像…", self.export_image, QKeySequence.Save)
@@ -239,7 +250,8 @@ class MainWindow(QMainWindow):
             tb.addAction(a)
             return a
 
-        add("open", "打开 netCDF 数据集（Ctrl+O）", self.open_file, "打开")
+        add("open", "打开 netCDF 数据集（Ctrl+O，可多选）", self.open_file, "打开")
+        add("folder", "打开文件夹，批量加入 nc 文件", self.open_folder, "文件夹")
         add("chart", "重新出图（F5）", self.request_render, "出图")
         tb.addSeparator()
         add("export", "导出图像（PNG/PDF/SVG…）", self.export_image, "导出图")
@@ -295,14 +307,115 @@ class MainWindow(QMainWindow):
     # 数据集
     # ==================================================================
     def open_file(self) -> None:
+        """
+        打开数据集 —— **支持一次选多个**。
+
+        批量处理的第一入口。以前这里用的是单选对话框，用户从主菜单进来
+        永远只能开一个文件，会以为软件不支持批量；多选能力藏在「时序分析」
+        面板里，等于没做。现在主入口本身就是多选。
+        """
         start = self._prefs.get("last_dir") or ""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "打开 netCDF / GRIB 数据集", start,
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "打开 netCDF / GRIB 数据集（可按住 Ctrl / Shift 多选）", start,
             "数据文件 (*.nc *.nc4 *.cdf *.grib *.grib2 *.grb *.grb2 *.hdf *.h5);;"
             "所有文件 (*)")
-        if path:
+        if paths:
+            self.add_datasets(paths, activate_first=True)
+
+    def open_folder(self) -> None:
+        """把一个目录下所有 nc 一次性加进来（逐日产品最常用）。"""
+        start = self._prefs.get("last_dir") or ""
+        d = QFileDialog.getExistingDirectory(self, "选择包含 nc 文件的文件夹", start)
+        if not d:
+            return
+        from ..core.series import SeriesBuilder
+        found = SeriesBuilder.expand([d])
+        if not found:
+            self._info("没有找到数据文件",
+                       "该文件夹里没有 .nc / .nc4 文件：\n%s" % d)
+            return
+        self.add_datasets(found, activate_first=True)
+        if len(found) > 1:
+            self.hint_label.setText(
+                "已加入 %d 个文件 —— 到右侧「时序分析」面板勾选指标，即可批量出图"
+                % len(found))
+
+    # ------------------------------------------------------------------
+    def add_datasets(self, paths, activate_first: bool = False) -> None:
+        """把若干文件加进数据集列表；不重复添加。"""
+        exist = {os.path.abspath(p) for p in self._datasets}
+        added = []
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap not in exist:
+                exist.add(ap)
+                self._datasets.append(ap)
+                added.append(ap)
+        if not added:
+            self._refresh_datasets()
+            return
+
+        # 时序面板用的是同一份清单，不再各记一套
+        if self._series_panel is not None:
+            try:
+                self._series_panel.set_paths(list(self._datasets))
+            except Exception:                           # noqa: BLE001
+                pass
+
+        if activate_first or self._source is None:
+            self._refresh_datasets()
+            self.open_dataset(added[0])
+        else:
+            self._refresh_datasets()
+
+    def _refresh_datasets(self) -> None:
+        active = self._source.path if self._source is not None else ""
+        self.source_panel.set_datasets(self._datasets, active)
+        n = len(self._datasets)
+        if n > 1:
+            self.hint_label.setText(
+                "已加载 %d 个数据集 —— 右侧「时序分析」面板可批量算指标" % n)
+
+    def _on_dataset_activated(self, path: str) -> None:
+        if path and (self._source is None or path != self._source.path):
             self.open_dataset(path)
 
+    def _on_datasets_removed(self, paths) -> None:
+        if not paths:
+            if self._datasets:
+                ask = QMessageBox.question(
+                    self, "清空数据集",
+                    "移除全部 %d 个数据集？" % len(self._datasets),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ask != QMessageBox.Yes:
+                    return
+            self._datasets = []
+        else:
+            drop = {os.path.abspath(p) for p in paths}
+            self._datasets = [p for p in self._datasets if p not in drop]
+        if self._series_panel is not None:
+            try:
+                self._series_panel.set_paths(list(self._datasets))
+            except Exception:                           # noqa: BLE001
+                pass
+        # 当前激活的若被移除，换到第一个；一个不剩就清空界面
+        if self._source is not None and self._source.path not in self._datasets:
+            try:
+                self._source.close()
+            except Exception:                           # noqa: BLE001
+                pass
+            self._source = None
+        if self._datasets:
+            self._refresh_datasets()
+            self.open_dataset(self._datasets[0])
+        else:
+            self.source_panel.set_source(None)
+            self.source_panel.set_datasets([], "")
+            self.plot_view.prepare()
+            self.plot_view.canvas.draw_idle()
+            self.setWindowTitle("%s · %s" % (APP_NAME, APP_NAME_CN))
+
+    # ------------------------------------------------------------------
     def open_dataset(self, path: str) -> None:
         try:
             src = NcSource(path)
@@ -313,6 +426,9 @@ class MainWindow(QMainWindow):
             self._source.close()
 
         self._source = src
+        if os.path.abspath(path) not in {os.path.abspath(p)
+                                         for p in self._datasets}:
+            self._datasets.append(os.path.abspath(path))
         self._prefs["last_dir"] = os.path.dirname(path)
         recent = [p for p in self._prefs.get("recent_files", []) if p != path]
         self._prefs["recent_files"] = [path] + recent[:9]
@@ -321,6 +437,7 @@ class MainWindow(QMainWindow):
         self.source_panel.set_source(src)
         for p in self._panels:
             p.set_source(src)
+        self._refresh_datasets()
 
         fields = src.plottable()
         if fields:
@@ -350,7 +467,16 @@ class MainWindow(QMainWindow):
         else:
             self._error("文件不存在", files[0])
 
+    def _leave_series_mode(self) -> None:
+        """用户去点变量 / 改地图参数 = 想回到普通出图，退出时序模式。"""
+        if self._series_panel is not None:
+            try:
+                self._series_panel.set_mode(False)
+            except Exception:                           # noqa: BLE001
+                pass
+
     def _on_variable_selected(self, name: str) -> None:
+        self._leave_series_mode()
         if self._source is None:
             return
         self._spec.variable = name
@@ -438,6 +564,8 @@ class MainWindow(QMainWindow):
 
     def _on_run_series(self, paths: list, changes: dict) -> None:
         """时序面板请求：用这批文件、按这些参数渲染。"""
+        # 先把挂起的防抖重绘停掉，否则它随后会用地图 kind 覆盖掉时序结果
+        self._render_timer.stop()
         self._series_paths = list(paths or [])
         if not self._series_paths:
             self._hint("时序分析需要先添加 nc 文件")

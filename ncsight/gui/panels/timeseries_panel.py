@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout,
                                QGroupBox, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QPushButton, QScrollArea,
@@ -34,9 +34,15 @@ class TimeSeriesPanel(PanelBase):
     title = "时序分析"
     icon_name = "series"
 
+    #: 请求主窗口弹文件对话框 —— 数据集清单由主窗口统一持有，
+    #: 面板不自己维护一份副本，避免两处状态不一致。
+    addFilesRequested = Signal()
+    addDirRequested = Signal()
+
     def _build(self) -> None:
         self._paths: list[str] = []
         self._built = False
+        self._want_spectrum = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 10)
         lay.setSpacing(8)
@@ -110,6 +116,14 @@ class TimeSeriesPanel(PanelBase):
 
         # ---------- 执行 ----------
         s4 = Section("出图", expanded=True)
+        # ★ 显式的模式开关 ★
+        # 时序面板必须参与 _collect_spec()，否则任何一个防抖重绘都会把
+        # 「时序」结果覆盖回地图。用一个开关表达"现在处于时序模式"。
+        self.mode_check = QCheckBox("用时序模式出图")
+        self.mode_check.setToolTip(
+            "勾上后，画布显示时序诊断图；取消勾选或点左侧变量即回到地图模式")
+        s4.add_widget(self.mode_check)
+
         b_run = button("计算并绘制诊断图", self._run)
         b_run.setObjectName("primaryButton")
         s4.add_widget(b_run)
@@ -146,20 +160,24 @@ class TimeSeriesPanel(PanelBase):
             self._probe_variables()
 
     def _add_files(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(
-            self, "添加 nc 数据文件（可多选）", "",
-            "netCDF 数据 (*.nc *.nc4 *.cdf *.grib *.grb);;所有文件 (*)")
-        if files:
-            self._extend(files)
+        # 交给主窗口统一处理：清单只有一份
+        self.addFilesRequested.emit()
 
     def _add_dir(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择包含 nc 文件的文件夹")
-        if d:
-            found = SeriesBuilder.expand([d])
-            if not found:
-                self.status.setText("该文件夹里没找到 .nc / .nc4 文件")
-                return
-            self._extend(found)
+        self.addDirRequested.emit()
+
+    def set_paths(self, paths) -> None:
+        """主窗口把数据集清单推过来（清单的唯一持有者是主窗口）。"""
+        ap = []
+        for p in (paths or []):
+            p = os.path.abspath(p)
+            if p not in ap:
+                ap.append(p)
+        if ap == self._paths:
+            return
+        self._paths = ap
+        self.var_combo.clear()
+        self._refresh_list()
 
     def _extend(self, paths) -> None:
         seen = set(os.path.abspath(p) for p in self._paths)
@@ -209,6 +227,8 @@ class TimeSeriesPanel(PanelBase):
     # 触发主窗口渲染
     # ------------------------------------------------------------------
     def _emit(self, kind: str, indicators: list) -> None:
+        if hasattr(self, "mode_check"):
+            self.mode_check.setChecked(True)
         if not self._paths:
             self._status_error("请先添加 nc 文件")
             return
@@ -232,17 +252,49 @@ class TimeSeriesPanel(PanelBase):
         self.status.setText(msg)
 
     def _run(self) -> None:
+        self._want_spectrum = False
         self._emit("series", [])
 
     def _run_spectrum(self) -> None:
+        self._want_spectrum = True
         self._emit("spectrum", ["spectrum", "summary"])
 
+    def _run_series_mode(self) -> None:
+        self._want_spectrum = False
+
     def _run_all(self) -> None:
+        self._want_spectrum = False
         inds = ["trend", "mk", "sen", "running", "summary", "anomaly",
                 "seasonal", "spectrum", "autocorr", "variability"]
         self._emit("series", inds)
 
     # ------------------------------------------------------------------
-    # 让主窗口能在结束后回写状态
+    # 参与 PlotSpec 的收集：勾了时序模式才改 spec
+    def _apply(self, spec) -> None:
+        if not (hasattr(self, "mode_check") and self.mode_check.isChecked()):
+            return
+        if not self._paths:
+            return
+        inds = self.selected_indicators()
+        spec.kind = "spectrum" if getattr(self, "_want_spectrum", False) else "series"
+        if inds:
+            spec.indicators = list(inds)
+        spec.series_stat = self.stat_combo.currentData() or "mean"
+        var = self.var_combo.currentText().strip()
+        if var:
+            spec.series_variable = var
+        spec.screen_cells = 0            # 时序点少，不做降采样
+        # 清掉「色标」面板残留的 vmin/vmax / 对数轴等设置：
+        # 那些是给地图色标用的，套到时序曲线上会把纵轴拉得离谱。
+        spec.vmin = None
+        spec.vmax = None
+        spec.log = False
+        spec.center_zero = False
+
+    def set_mode(self, on: bool) -> None:
+        """外部（主窗口）切换时序模式。"""
+        if hasattr(self, "mode_check"):
+            self.mode_check.setChecked(bool(on))
+
     def report(self, text: str) -> None:
         self.status.setText(text)

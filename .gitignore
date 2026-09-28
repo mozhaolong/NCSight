@@ -45,6 +45,8 @@ htmlcov/
 _smoke/
 _smoke_core.py
 _smoke_gui.py
+_msg.txt
+_smoke_multi.py
 _series_test/
 _r.txt
 _p.txt
