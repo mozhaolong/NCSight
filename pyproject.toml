@@ -51,7 +51,8 @@ all = [
 ncsight = "ncsight.cli:main"
 
 [project.urls]
-Homepage = "https://example.invalid/ncsight"
+Homepage = "https://github.com/USERNAME/ncsight"
+Issues = "https://github.com/USERNAME/ncsight/issues"
 Changelog = "CHANGELOG.md"
 
 [tool.setuptools.dynamic]

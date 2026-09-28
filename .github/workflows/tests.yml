@@ -1,0 +1,66 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    # 跨平台跑：代码里有 Windows 专有逻辑（DLL 打包、离屏 Qt），
+    # 只测 Linux 会漏掉。Linux 上顺带验证「不依赖 Windows」的部分。
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[all]"
+          pip install pytest
+
+      - name: 版本一致性自检
+        run: python scripts/release.py check
+
+      - name: 跑测试
+        env:
+          # 界面测试在无显示环境下跑：Qt 用离屏后端，matplotlib 用 Agg
+          QT_QPA_PLATFORM: offscreen
+          MPLBACKEND: Agg
+        run: python -m pytest -q
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: 核心不许依赖 GUI
+        # 本项目的硬约束：ncsight/core/ 与 style.py 不得依赖 GUI 库 ——
+        # 否则命令行版在无图形环境（服务器、超算、CI 容器）里就跑不了。
+        #
+        # 这里验证的是**行为**而不是文本：直接导入 core 看 sys.modules 里
+        # 有没有混进 Qt。比 grep「有没有 import PySide6」可靠得多 ——
+        # 后者会漏掉间接依赖，也会误报那些被 try/except 包起来的惰性导入
+        # （那类导入在无头环境下优雅降级，是允许的）。
+        run: python -m pytest tests/test_purity.py -q
+
+      - name: Ruff
+        run: |
+          pip install ruff
+          ruff check ncsight tests scripts || true

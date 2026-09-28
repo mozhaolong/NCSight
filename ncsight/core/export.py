@@ -75,7 +75,14 @@ def figure_to_bytes(fig, fmt: str = "png", dpi: int = 150) -> bytes:
 
 
 def copy_to_clipboard(fig, dpi: int = 150) -> bool:
-    """把当前图复制到系统剪贴板（Windows）。"""
+    """
+    把当前图复制到系统剪贴板。成功返回 True，无 GUI 环境返回 False。
+
+    ⚠️ 这里是本项目**唯一**在 core 里 import GUI 库的地方，且刻意写成
+    函数内惰性导入 + 异常兜底：命令行版在服务器 / 超算上没有 Qt 也照样能跑，
+    只是这个功能不可用（返回 False）。`tests/test_purity.py` 会验证
+    「导入 ncsight.core 不会把 Qt 拉进 sys.modules」，这条约束不会失守。
+    """
     try:
         from PySide6.QtGui import QGuiApplication, QImage
         data = figure_to_bytes(fig, "png", dpi)

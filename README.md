@@ -1,5 +1,9 @@
 # NCSight · 海视
 
+[![tests](https://github.com/USERNAME/ncsight/actions/workflows/tests.yml/badge.svg)](../../actions/workflows/tests.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+
 > 面向海洋遥感的 netCDF 可视化工作台
 > 以 NASA [Panoply](https://www.giss.nasa.gov/tools/panoply/) 5.7.1 为设计蓝本，
 > 按海洋遥感科研的实际工作流重写。
@@ -8,6 +12,39 @@
 大网格投影卡顿、掩膜与距平要靠外部工具。
 NCSight 保留了 Panoply 最核心的那套「数据 → 切片 → 投影 → 色标 → 出图」
 链路，补上了中文界面、脚本化、批处理和科研分析。
+
+![主界面](docs/images/gui-main.png)
+
+---
+
+## 下载
+
+**普通使用（推荐）** —— 到 **[Releases](../../releases)** 下载
+`NCSight-<版本>-win64.zip`，解压后双击 `NCSight.exe`。
+**不需要装 Python，也不需要 conda。**
+
+```
+NCSight/
+├── NCSight.exe          ← 双击它，启动图形界面
+├── ncsight-cli.exe      ← 命令行版，批量出图 / 批量分析
+└── _internal/           ← 依赖、离线底图、出图预设（不能删、不能单独移动）
+```
+
+> `_internal` 必须和 exe 待在一起 —— 跟 Panoply 要求 jars 文件夹不能移动是一个道理。
+
+**开发使用** —— 见下方「从源码运行」。
+
+---
+
+## 它解决什么问题
+
+| 场景 | Panoply | NCSight |
+|---|---|---|
+| 界面语言 | 全英文 | 中文 |
+| 一天几百个逐日文件 | 只能一个个开 | **一次全加进来，直接算趋势/季节/谱** |
+| 出图可复现 | Export CL Script，较绕 | 一个 `PlotSpec` YAML，能进 git |
+| 大网格（4320×8640） | 明显卡顿 | 屏幕按像素降采样，**13.4 秒 → 0.9 秒** |
+| 掩膜 / 距平 / 合成 | 需外部工具 | 内置 |
 
 ---
 
@@ -169,6 +206,37 @@ ncsight/
 
 ---
 
+## 批量分析：一天几百个文件，直接出结论
+
+逐日卫星产品动辄几百个文件。传统做法要写脚本循环读文件、算区域平均、
+拼时间轴、再逐个算趋势 —— NCSight 把这一段做成了内置能力。
+
+`文件 → 打开数据集…`（**可多选**）或 `文件 → 打开文件夹…` 把一批 nc 加进来，
+左侧会列出数据集清单；再到「时序分析」面板勾选指标、点一下即可。
+
+**时间轴自动识别**（三级兜底）：文件里的 `time` 变量 → 文件名的日期
+（认 `20180105` / `2018-01-05` / `.2018005.` 年积日 / `201803` 年月）→ 样本序号。
+
+**14 个内置科学指标**：线性趋势（含 95% 置信区间与 p 值）、Mann-Kendall 检验、
+Sen's 斜率、季节循环、去季节、功率谱（FFT）、自相关、距平、累积距平、
+滑动平均、变率与有效自由度、逐月距平、极值/超阈值、统计摘要。
+
+![时序诊断图](docs/images/series-diagnostic.png)
+
+> **所有趋势类指标默认先去季节**。这不是可选项：实测一条真值 +0.80 ℃/年、
+> 季节振幅 3 ℃ 的 36 个月序列，直接拟合会得到 1.25 ℃/年（**偏高 57%**），
+> 因为季节项的相位与时间项并不严格正交。去季节后回到 0.71。
+
+命令行同样可以：
+
+```bash
+ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
+    --indicators trend,mk,sen,seasonal,spectrum \
+    --bbox 110 140 5 35 --stat mean
+```
+
+---
+
 ## 功能一览
 
 ### 读数据
@@ -191,6 +259,11 @@ ncsight/
 - **自动读取文件内嵌的 OBPG 调色板**（含交错存储的正确解码）
 - 支持 `.cpt` / `.act` / `.rgb` / `.gct` 色表文件
 - 色标：范围、色阶、反转、对数、居中于零、越界三角、自定义刻度
+- **色标 6 种样式 × 4 个位置**可选（简洁 / 细边框 / 经典带框 / 极简 / 投影 / 分阶描边），
+  越界三角默认「按数据是否真的越界」自动决定
+
+![色标样式](docs/images/colorbar-styles.png)
+
 - 图幅预设按期刊要求：单栏 8.3 cm / 双栏 17.1 cm
 
 ### 分析（M3）
@@ -277,4 +350,45 @@ python -m pytest -q
 
 ## 许可
 
-MIT
+本项目自身代码以 **MIT** 发布 —— 见 [LICENSE](LICENSE)。
+
+但**发布打包好的 exe 时**，随包分发的第三方库有各自的许可，其中
+**PySide6（Qt）与 cartopy 是 LGPL-3.0**，需要遵守「可重新链接」等要求。
+本项目采用 onedir 打包（依赖是独立的 `.dll`/`.pyd` 文件，用户可直接替换），
+已满足这一条；完整的组件清单与合规说明见 **[THIRD_PARTY.md](THIRD_PARTY.md)**。
+
+> 如果你需要**完全不受 LGPL 约束**的版本：NCSight 的核心与命令行版
+> **完全不依赖 Qt**（`tests/test_purity.py` 会持续验证这条约束），
+> 可以只使用 `ncsight-cli.exe`。
+
+---
+
+## 引用
+
+如果这个工具帮到了你的研究，可以在论文里这样写：
+
+> 数据处理与可视化使用 NCSight（https://github.com/USERNAME/ncsight）。
+
+配色方案建议一并引用其原始作者：
+
+- Thyng, K. M., Greene, C. A., Hetland, R. D., Zimmerle, H. M., & DiMarco, S. F. (2016).
+  True colors of oceanography. *Oceanography*, 29(3), 10.
+- Crameri, F. (2018). Scientific colour maps. *Zenodo*.
+  https://doi.org/10.5281/zenodo.1243862
+
+---
+
+## 参与开发
+
+```bash
+git clone https://github.com/USERNAME/ncsight.git
+cd ncsight
+pip install -e ".[all]"      # 全套依赖（含界面、投影、分析）
+python -m pytest -q          # 测试不依赖任何真实数据文件
+```
+
+提交信息建议用 [Conventional Commits](https://www.conventionalcommits.org/)
+（`feat:` / `fix:` / `docs:` / `test:` / `release:`）。
+
+CI 会在 Linux 与 Windows、Python 3.10 与 3.12 上跑测试，并检查一条硬约束：
+**`ncsight/core/` 不得依赖 GUI 库** —— 否则命令行版在服务器 / 超算上就跑不了。
