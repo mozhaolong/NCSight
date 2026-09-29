@@ -22,14 +22,182 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 
+def _enable_crash_log() -> str:
+    """
+    打开崩溃日志。
+
+    打包后的程序遇到**硬崩溃**（段错误、C++ 层异常）时，Python 的 traceback
+    抓不到 —— 进程直接消失，用户只看到「闪退」。faulthandler 能在崩溃那一瞬
+    把各线程的 Python 栈写进文件，是定位闪退唯一有效的办法。
+
+    日志：~/.ncsight/crash.log（出问题时把这个文件发出来即可定位）
+    """
+    import time
+    import faulthandler
+    path = os.path.join(os.path.expanduser("~"), ".ncsight", "crash.log")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fh = open(path, "a", encoding="utf-8", buffering=1)
+        fh.write("\n" + "=" * 72 + "\n")
+        fh.write("NCSight 启动于 %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        try:
+            from ncsight.version import version_string
+            fh.write("版本：%s    运行模式：%s\n"
+                     % (version_string(),
+                        "打包(frozen)" if getattr(sys, "frozen", False)
+                        else "源码"))
+        except Exception:                               # noqa: BLE001
+            pass
+        fh.write("=" * 72 + "\n")
+        fh.flush()
+        faulthandler.enable(file=fh, all_threads=True)
+        return path
+    except Exception:                                   # noqa: BLE001
+        try:
+            faulthandler.enable()
+        except Exception:                               # noqa: BLE001
+            pass
+        return ""
+
+
+def _install_excepthook(log_path: str) -> None:
+    """未捕获的 Python 异常也写进同一个日志。"""
+
+    def _hook(exc_type, exc, tb):
+        import traceback
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            if log_path:
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write("\n--- 未捕获异常 ---\n" + text + "\n")
+        except Exception:                               # noqa: BLE001
+            pass
+        sys.__excepthook__(exc_type, exc, tb)
+
+    sys.excepthook = _hook
+
+
+def _crash_probe(argv) -> int:
+    """
+    隐藏开关 `--crashprobe <data.nc>`：在**真实 Qt 平台**上依次切换底图精度。
+
+    为什么要这么个东西：离屏平台走的是「渲染到 QImage」，真实平台走的是
+    「控件后备存储」，不是同一条绘制路径 —— 只在真实平台出现的闪退，
+    离屏测试根本复现不了。这个探针刻意用真实平台，且自带崩溃日志。
+    """
+    import time
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    log_path = _enable_crash_log()
+    _install_excepthook(log_path)
+    print("崩溃日志：%s" % log_path, flush=True)
+
+    data = next((a for a in argv if not a.startswith("-")), "")
+    if not data or not os.path.exists(data):
+        print("用法：NCSight.exe --crashprobe <某个.nc>", flush=True)
+        return 2
+
+    from ncsight.gui.app import create_app
+    from ncsight.gui.main_window import MainWindow
+
+    app = create_app([])
+    win = MainWindow()
+    win.resize(1400, 860)
+    win.show()
+    print("主窗口已显示", flush=True)
+
+    def pump(sec):
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < sec:
+            QApplication.processEvents()
+            time.sleep(0.005)
+
+    def settle(timeout=180):
+        started = False
+        t0 = time.perf_counter()
+        while time.perf_counter() - t0 < timeout:
+            QApplication.processEvents()
+            if win.renderer.busy or win.renderer.has_pending():
+                started = True
+            if started and not win.renderer.busy and not win.renderer.has_pending():
+                return time.perf_counter() - t0
+            time.sleep(0.01)
+        return -1.0
+
+    def say(msg):
+        print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+    def run():
+        import traceback
+        try:
+            say("A 打开数据集")
+            win.open_dataset(data)
+            pump(0.3)
+            say("  A 用时 %.2f 秒" % settle())
+
+            panel = next((p for p in win._panels if hasattr(p, "res_combo")), None)
+            if panel is None:
+                say("找不到地图面板；先把精度那一档的控件名核对一下")
+                os._exit(3)
+            say("精度可选项 %s" % [panel.res_combo.itemData(i)
+                                  for i in range(panel.res_combo.count())])
+
+            for name, val in (("B 中精度 50m", "50m"),
+                              ("C 高精度 10m", "10m"),
+                              ("D 回到 110m", "110m")):
+                say(name)
+                i = panel.res_combo.findData(val)
+                if i < 0:
+                    i = panel.res_combo.findText(val)
+                say("  setCurrentIndex(%d)" % i)
+                panel.res_combo.setCurrentIndex(i)
+                pump(0.3)
+                say("  用时 %.2f 秒" % settle())
+
+            say("E 勾选国界")
+            panel.cb_borders.setChecked(True)
+            pump(0.3)
+            say("  用时 %.2f 秒" % settle())
+
+            say("F 取消国界，快速来回切 10 次")
+            panel.cb_borders.setChecked(False)
+            for k in range(10):
+                v = ("110m", "50m")[k % 2]
+                panel.res_combo.setCurrentIndex(max(0, panel.res_combo.findData(v)))
+                pump(0.25)
+                say("  F-%d -> %s" % (k, v))
+            say("  用时 %.2f 秒" % settle())
+
+            say("=== 全部步骤跑完，没有崩溃 ===")
+            win.close()
+        except Exception as exc:                        # noqa: BLE001
+            say("!! Python 异常：%s" % exc)
+            say(traceback.format_exc())
+        finally:
+            os._exit(0)
+
+    QTimer.singleShot(600, run)
+    app.exec()
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
+
+    # ---- 崩溃日志：**放在最前面**，越早启用越能抓到早期崩溃 ----
+    log_path = _enable_crash_log()
+    _install_excepthook(log_path)
 
     # ---- 自检模式：不打界面，离屏把整条链路跑一遍 ----
     # 打包后用它验证「Qt 插件齐不齐、底图在不在、能不能出图」，
     # 免去手工双击试错。
     if "--selftest" in argv:
         return _selftest([a for a in argv if a != "--selftest"])
+
+    # ---- 崩溃复现探针：在真实平台驱动底图精度切换 ----
+    if "--crashprobe" in argv:
+        return _crash_probe([a for a in argv if a != "--crashprobe"])
 
     dataset = None
     args = [a for a in argv if not a.startswith("-")]

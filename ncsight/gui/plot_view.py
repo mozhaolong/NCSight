@@ -121,6 +121,24 @@ class PlotView(QWidget):
         old = self.canvas
         self._lay.removeWidget(old)
         old.setParent(None)
+
+        # ★ 先"解绑"再删除 ★
+        # FigureCanvasQTAgg 在构造时会把自己挂到 figure.canvas 上（反向引用）。
+        # 如果直接 deleteLater() 掉画布，旧 Figure 的 .canvas 就指向了一个
+        # **已销毁的 C++ 对象** —— 一旦有代码碰到它（改图、刷新、matplotlib
+        # 内部回调），就是段错误级别的硬崩溃：进程直接消失，没有 traceback。
+        # 这里先给它换上一个纯 Agg 画布，把引用链断开，顺手 clear 释放内存。
+        old_fig = getattr(old, "figure", None)
+        if old_fig is not None:
+            try:
+                from matplotlib.backends.backend_agg import FigureCanvasAgg
+                old_fig.set_canvas(FigureCanvasAgg(old_fig))
+            except Exception:                           # noqa: BLE001
+                pass
+            try:
+                old_fig.clear()                         # 释放网格/底图对象
+            except Exception:                           # noqa: BLE001
+                pass
         old.deleteLater()
 
         canvas = FigureCanvas(fig)

@@ -150,30 +150,43 @@ def _add_shapefile_cartopy(ax, path: str, color: str, width: float) -> bool:
 _plain_cache = {}
 
 
+#: 超过这个顶点数就不交给 shapely 抽稀 —— Douglas-Peucker 是递归实现，
+#: 几何体太大时 GEOS 可能把 C 栈用穿，那是段错误级别的硬崩溃
+#: （进程直接消失、连 traceback 都没有，在打包环境里尤其难查）。
+_SHAPELY_MAX_POINTS = 200_000
+
 _clip_cache = {}
 
 
 def simplify_polyline(pts: np.ndarray, tol: float) -> np.ndarray:
     """
     按容差抽稀一条折线。优先用 shapely 的 Douglas-Peucker（保形最好），
-    没有 shapely 就退化成「按累计弧长等距取样」。
+    否则退化成「按累计弧长等距取样」。
 
     为什么要抽稀：投影图里每个顶点都要经 cartopy 做一次投影变换。
     10m 海岸线有 41 万个顶点，屏幕上一条线最多占两三个像素，
     绝大多数的点根本画不出来 —— 抽稀掉它们纯粹是省时间。
+
+    ⚠️ 超长折线不走 shapely：Douglas-Peucker 是递归实现，几何体太大时
+    GEOS 可能把 C 栈用穿 —— 那是**段错误级别的硬崩溃**（进程直接消失），
+    在打包环境里尤其难查。顶点数超过阈值就直接用等距取样，代价可控。
     """
     if tol <= 0 or pts is None or len(pts) < 3:
         return pts
-    try:
-        from shapely.geometry import LineString
-        g = LineString(pts).simplify(tol, preserve_topology=False)
-        out = np.asarray(g.coords, dtype="float64")
-        if out.ndim == 2 and len(out) >= 2:
-            return out
-        return pts
-    except Exception:                                   # noqa: BLE001
-        pass
-    # 退化方案：按累计弧长等距取样（向量化，很快）
+    if len(pts) <= _SHAPELY_MAX_POINTS:
+        try:
+            from shapely.geometry import LineString
+            g = LineString(pts).simplify(tol, preserve_topology=False)
+            out = np.asarray(g.coords, dtype="float64")
+            if out.ndim == 2 and len(out) >= 2:
+                return out
+        except Exception:                               # noqa: BLE001
+            pass
+    return _stride_decimate(pts, tol)
+
+
+def _stride_decimate(pts: np.ndarray, tol: float) -> np.ndarray:
+    """按累计弧长等距取样（纯向量化，不依赖 GEOS，超长折线也能安全处理）。"""
     try:
         d = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
         cum = np.concatenate(([0.0], np.cumsum(d)))

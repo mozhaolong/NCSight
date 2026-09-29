@@ -264,7 +264,13 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection, fig)
 
     # 用预读好的折线集合叠加底图，而不是 ax.coastlines()/add_feature ——
     # 后者的 FeatureArtist 会在每次绘制时重新投影几何体，占掉近一秒主线程卡顿。
-    add_overlays_projected(ax, spec.overlays, src_crs, bbox=spec.bbox)
+    # 整体兜底：底图出问题最多是没有海岸线，绝不能让整个出图失败。
+    try:
+        add_overlays_projected(ax, spec.overlays, src_crs, bbox=spec.bbox)
+    except Exception as exc:                            # noqa: BLE001
+        import sys as _sys
+        print("底图叠加失败（已跳过）：%s: %s" % (type(exc).__name__, exc),
+              file=_sys.stderr)
 
     if spec.show_grid:
         try:

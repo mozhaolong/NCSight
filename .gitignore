@@ -45,6 +45,8 @@ htmlcov/
 _smoke/
 _smoke_core.py
 _smoke_gui.py
+_crash.log
+_probe_crash.py
 _v3.txt
 _v2.txt
 _g2.txt
