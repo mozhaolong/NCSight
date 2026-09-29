@@ -21,6 +21,13 @@
 
 ---
 
+## [0.7.3] - 2026-09-29
+
+### 计划中
+- （待补充）
+
+---
+
 ## [0.7.2] - 2026-09-29
 
 ### 计划中
@@ -289,7 +296,7 @@ M1 · 最小可用内核与命令行：打通「读 nc → 出图 → 存文件�
 
 ---
 
-[Unreleased]: https://example.invalid/ncsight/compare/v0.7.2...HEAD
+[Unreleased]: https://example.invalid/ncsight/compare/v0.7.3...HEAD
 [0.3.0]: https://example.invalid/ncsight/compare/v0.2.0...v0.3.0
 [0.2.0]: https://example.invalid/ncsight/compare/v0.1.0...v0.2.0
 [0.1.0]: https://example.invalid/ncsight/releases/tag/v0.1.0
