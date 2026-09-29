@@ -92,72 +92,116 @@ def has_offline_basemap(resolution: str = "110m") -> bool:
 # --------------------------------------------------------------------------
 # 给 cartopy 的 GeoAxes 叠加
 # --------------------------------------------------------------------------
-def add_overlays(ax, spec: OverlaySpec, lons=None, lats=None) -> None:
-    """在 cartopy GeoAxes 上叠加底图。若 cartopy 不可用则静默跳过。"""
-    if not cartopy_available():
-        return
-    import cartopy.feature as cfeature
-
-    try:
-        if spec.land:
-            ax.add_feature(cfeature.LAND.with_scale(spec.resolution),
-                           facecolor="#f4f4f2", edgecolor="none", zorder=0.5)
-        if spec.ocean:
-            ax.add_feature(cfeature.OCEAN.with_scale(spec.resolution),
-                           facecolor="#f0f5f9", edgecolor="none", zorder=0.4)
-    except Exception:                                   # noqa: BLE001
-        pass
-
-    def _line(name, width, color):
-        try:
-            ax.add_feature(getattr(cfeature, name.upper()).with_scale(spec.resolution),
-                           linewidth=width, edgecolor=color, facecolor="none",
-                           zorder=6)
-        except Exception:                               # noqa: BLE001
-            pass
-
-    if spec.coastline:
-        _line("coastline", spec.line_width, spec.line_color)
-    if spec.borders:
-        _line("borders", spec.line_width * 0.8, spec.line_color)
-    if spec.lakes:
-        _line("lakes", spec.line_width * 0.7, spec.line_color)
-    if spec.rivers:
-        _line("rivers", spec.line_width * 0.6, "#6b7280")
-
-    if spec.shapefile:
-        _add_shapefile_cartopy(ax, spec.shapefile, spec.shapefile_color,
-                               spec.shapefile_width)
-
-
-def _add_shapefile_cartopy(ax, path: str, color: str, width: float) -> bool:
-    try:
-        import cartopy.crs as ccrs
-        from cartopy.io import shapereader
-        reader = shapereader.Reader(path)
-        for geom in reader.geometries():
-            ax.add_geometries([geom], ccrs.PlateCarree(),
-                              facecolor="none", edgecolor=color,
-                              linewidth=width, zorder=7)
-        return True
-    except Exception:                                   # noqa: BLE001
-        return False
-
-
 # --------------------------------------------------------------------------
-# 给普通（非 cartopy）Axes 叠加 —— 等距圆柱投影下用
+# 图层读取与缓存
 # --------------------------------------------------------------------------
 _plain_cache = {}
 
+#: 视野裁剪 + 抽稀的结果缓存（键里带 bbox 与容差）
+_clip_cache = {}
 
 #: 超过这个顶点数就不交给 shapely 抽稀 —— Douglas-Peucker 是递归实现，
 #: 几何体太大时 GEOS 可能把 C 栈用穿，那是段错误级别的硬崩溃
 #: （进程直接消失、连 traceback 都没有，在打包环境里尤其难查）。
 _SHAPELY_MAX_POINTS = 200_000
 
-_clip_cache = {}
+
+def read_shapefile_parts(path: str) -> list:
+    """
+    读一个 shapefile 的折线/多边形顶点，返回 [(N,2) 坐标数组]。
+
+    ★ 为什么不用 cartopy 的 `shapereader.Reader` ★
+    它在 `__init__` 里会为每个 shp 创建一个 `pyproj.CRS`（从 WKT 解析）。
+    而 **PROJ 的全局状态不是线程安全的** —— 渲染跑在工作线程里，
+    如果这个「首次创建 CRS」撞上主线程也在用 PROJ，就会直接
+    `access violation` 闪退。实测抓到的栈：
+
+        pyproj/crs/crs.py:350 in __init__
+        ← cartopy/io/shapereader.py:145 in __init__
+        ← ncsight/core/overlay.py in add_overlays_plain   （渲染工作线程）
+        主线程当时正在跑 Qt 事件循环
+
+    我们画海岸线只需要**坐标本身**，根本用不到 CRS。
+    pyshp（`shapefile`）是纯 Python、不碰 PROJ，从根上避免这个问题。
+    （pyshp 是 cartopy 的依赖，装机必有；万一没有再退回 cartopy。）
+    """
+    try:
+        import shapefile as pyshp
+    except Exception:                                   # noqa: BLE001
+        return _read_parts_via_cartopy(path)
+
+    out = []
+    try:
+        reader = pyshp.Reader(path)
+        try:
+            for shp in reader.iterShapes():
+                pts = getattr(shp, "points", None)
+                if not pts:
+                    continue
+                parts = list(shp.parts) + [len(pts)]
+                for k in range(len(parts) - 1):
+                    seg = pts[parts[k]:parts[k + 1]]
+                    if len(seg) > 1:
+                        out.append(np.asarray(seg, dtype="float64"))
+        finally:
+            try:
+                reader.close()
+            except Exception:                           # noqa: BLE001
+                pass
+    except Exception:                                   # noqa: BLE001
+        return _read_parts_via_cartopy(path)
+    return out
 
 
+def _read_parts_via_cartopy(path: str) -> list:
+    """兜底路径：pyshp 不可用时才走，注意它有上面说的线程安全问题。"""
+    out = []
+    try:
+        from cartopy.io import shapereader
+        for geom in shapereader.Reader(path).geometries():
+            for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
+                try:
+                    xs, ys = part.xy
+                except Exception:                       # noqa: BLE001
+                    continue
+                if len(xs) > 1:
+                    out.append(np.column_stack([np.asarray(xs),
+                                                np.asarray(ys)]))
+    except Exception:                                   # noqa: BLE001
+        pass
+    return out
+
+
+def natural_earth_segments(resolution: str, category: str, name: str):
+    """
+    读一个 Natural Earth 图层，缓存成 [(N,2) 坐标数组]。
+
+    两种渲染路径共用同一份缓存：等距圆柱走 `add_overlays_plain`，
+    投影图走 `add_overlays_projected`。避免重复读 shapefile。
+
+    `natural_earth()` 只负责「把数据文件找出来」（必要时下载），
+    **不创建 CRS**，是安全的；真正的读取交给 pyshp。
+    """
+    key = (resolution, category, name)
+    segs = _plain_cache.get(key)
+    if segs is not None:
+        return segs
+
+    segs = []
+    try:
+        from cartopy.io import shapereader
+        shp = shapereader.natural_earth(resolution=resolution,
+                                        category=category, name=name)
+        segs = read_shapefile_parts(shp)
+    except Exception:                                   # noqa: BLE001
+        segs = []
+    _plain_cache[key] = segs
+    return segs
+
+
+# --------------------------------------------------------------------------
+# 视野裁剪与抽稀
+# --------------------------------------------------------------------------
 def simplify_polyline(pts: np.ndarray, tol: float) -> np.ndarray:
     """
     按容差抽稀一条折线。优先用 shapely 的 Douglas-Peucker（保形最好），
@@ -168,8 +212,7 @@ def simplify_polyline(pts: np.ndarray, tol: float) -> np.ndarray:
     绝大多数的点根本画不出来 —— 抽稀掉它们纯粹是省时间。
 
     ⚠️ 超长折线不走 shapely：Douglas-Peucker 是递归实现，几何体太大时
-    GEOS 可能把 C 栈用穿 —— 那是**段错误级别的硬崩溃**（进程直接消失），
-    在打包环境里尤其难查。顶点数超过阈值就直接用等距取样，代价可控。
+    GEOS 可能把 C 栈用穿 —— 那是段错误级别的硬崩溃。
     """
     if tol <= 0 or pts is None or len(pts) < 3:
         return pts
@@ -197,6 +240,18 @@ def _stride_decimate(pts: np.ndarray, tol: float) -> np.ndarray:
         return pts[idx] if idx.size >= 2 else pts
     except Exception:                                   # noqa: BLE001
         return pts
+
+
+def view_tolerance(bbox, target_px: int = 1400) -> float:
+    """
+    由视野跨度推出「一个屏幕像素对应多少度」，作为抽稀容差。
+    抽稀到亚像素级就够了 —— 再细的顶点画不出来，只会拖慢投影变换。
+    """
+    if not bbox or len(bbox) != 4 or target_px <= 0:
+        return 0.0
+    span = max(abs(float(bbox[1]) - float(bbox[0])),
+               abs(float(bbox[3]) - float(bbox[2])), 1e-6)
+    return span / float(target_px)
 
 
 def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
@@ -231,66 +286,33 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
             continue
         out.append(simplify_polyline(s, tol) if tol > 0 else s)
 
-    # 缓存别无限涨
     if len(_clip_cache) > 64:
         _clip_cache.clear()
     _clip_cache[key] = out
     return out
 
 
-def view_tolerance(bbox, target_px: int = 1400) -> float:
+def add_overlays(ax, spec: OverlaySpec, bbox=None) -> None:
     """
-    由视野跨度推出「一个屏幕像素对应多少度」，作为抽稀容差。
+    叠加底图（通用入口）。
 
-    抽稀到亚像素级就够了 —— 再细的顶点画不出来，只会拖慢投影变换。
+    现在两种渲染路径都走同一条实现 —— 预读折线 + LineCollection，
+    且 shapefile 一律用 pyshp 读（**不在工作线程里创建 pyproj CRS**，
+    原因见 read_shapefile_parts 的说明）。
     """
-    if not bbox or len(bbox) != 4 or target_px <= 0:
-        return 0.0
-    span = max(abs(float(bbox[1]) - float(bbox[0])),
-               abs(float(bbox[3]) - float(bbox[2])), 1e-6)
-    return span / float(target_px)
-
-
-def natural_earth_segments(resolution: str, category: str, name: str):
-    """
-    读一个 Natural Earth 图层，缓存成 [(N,2) 坐标数组]。
-
-    两种渲染路径共用同一份缓存：等距圆柱走 `add_overlays_plain`，
-    投影图走 `add_overlays_projected`。避免重复读 shapefile。
-    """
-    key = (resolution, category, name)
-    segs = _plain_cache.get(key)
-    if segs is not None:
-        return segs
-
-    segs = []
-    try:
-        from cartopy.io import shapereader
-        shp = shapereader.natural_earth(resolution=resolution,
-                                        category=category, name=name)
-        for geom in shapereader.Reader(shp).geometries():
-            for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
-                try:
-                    xs, ys = part.xy
-                except Exception:                       # noqa: BLE001
-                    continue
-                if len(xs) > 1:
-                    segs.append(np.column_stack([np.asarray(xs),
-                                                 np.asarray(ys)]))
-    except Exception:                                   # noqa: BLE001
-        segs = []
-    _plain_cache[key] = segs
-    return segs
+    add_overlays_plain(ax, spec, bbox=bbox)
 
 
 def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
     """
     给投影图（cartopy GeoAxes）叠加底图。
 
-    **为什么不用 `ax.coastlines()`**：cartopy 的 FeatureArtist 是在**每次绘制时**
-    才去读几何体、做投影和裁剪的 —— 这一步跑在 GUI 主线程上，
+    **为什么不用 `ax.coastlines()` / `add_feature`**：cartopy 的 FeatureArtist
+    是在**每次绘制时**才去读几何体、做投影和裁剪的 —— 这一步跑在 GUI 主线程上，
     实测会让界面卡顿近一秒。这里改成预先读好折线、装进一个 LineCollection，
-    交给 matplotlib 的常规变换链路，绘制开销降到几乎可以忽略。
+    交给 matplotlib 的常规变换链路。
+
+    另外 `add_overlays` 已经统一到 plain 实现上，所以这里与它逻辑一致。
     """
     from matplotlib.collections import LineCollection
 
@@ -306,10 +328,11 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
         layers.append(("physical", "rivers_lake_centerlines",
                        spec.line_width * 0.6, "#6b7280"))
 
+    tol = view_tolerance(bbox)
     for category, name, width, color in layers:
         segs = clip_segments(
             natural_earth_segments(spec.resolution, category, name), bbox,
-            tol=view_tolerance(bbox))
+            tol=tol)
         if not segs:
             continue
         ax.add_collection(LineCollection(
@@ -318,17 +341,8 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
 
     if spec.shapefile:
         try:
-            from cartopy.io import shapereader
-            polys = []
-            for geom in shapereader.Reader(spec.shapefile).geometries():
-                for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
-                    try:
-                        xs, ys = part.xy
-                    except Exception:                   # noqa: BLE001
-                        continue
-                    if len(xs) > 1:
-                        polys.append(np.column_stack([np.asarray(xs),
-                                                      np.asarray(ys)]))
+            polys = clip_segments(read_shapefile_parts(spec.shapefile), bbox,
+                                  tol=tol)
             if polys:
                 ax.add_collection(LineCollection(
                     polys, colors=spec.shapefile_color,
@@ -363,26 +377,8 @@ def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
                        spec.line_width * 0.6, "#6b7280"))
 
     for category, name, width, color in layers:
-        key = (spec.resolution, category, name)
-        segs = _plain_cache.get(key)
-        if segs is None:
-            segs = []
-            try:
-                shp = shapereader.natural_earth(resolution=spec.resolution,
-                                                category=category, name=name)
-                reader = shapereader.Reader(shp)
-                for geom in reader.geometries():
-                    for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
-                        try:
-                            xs, ys = part.xy
-                        except Exception:               # noqa: BLE001
-                            continue
-                        if len(xs) > 1:
-                            segs.append(np.column_stack([np.asarray(xs),
-                                                         np.asarray(ys)]))
-            except Exception:                           # noqa: BLE001
-                segs = []
-            _plain_cache[key] = segs
+        # 统一走 pyshp 读取（缓存 + 不在工作线程里创建 pyproj CRS）
+        segs = natural_earth_segments(spec.resolution, category, name)
         segs = clip_segments(segs, bbox, tol=view_tolerance(bbox))
         if not segs:
             continue
@@ -423,13 +419,26 @@ def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
 
 
 def shapefile_geometry(path: str):
-    """读取 shapefile 的所有几何体，供掩膜使用。"""
-    try:
-        from cartopy.io import shapereader
-        reader = shapereader.Reader(path)
-        return list(reader.geometries())
-    except Exception:                                   # noqa: BLE001
-        return []
+    """读取 shapefile 的坐标数组，供掩膜使用（pyshp，不碰 pyproj）。"""
+    return read_shapefile_parts(path)
+
+
+def shapefile_paths(path: str):
+    """把 shapefile 读成 matplotlib Path 列表（掩膜用）。"""
+    return parts_to_paths(read_shapefile_parts(path))
+
+
+def parts_to_paths(parts):
+    from matplotlib.path import Path
+    out = []
+    for arr in parts or []:
+        try:
+            a = np.asarray(arr, dtype="float64")
+            if a.ndim == 2 and a.shape[0] >= 3:
+                out.append(Path(a))
+        except Exception:                               # noqa: BLE001
+            continue
+    return out
 
 
 def cartopy_feature(name: str, resolution: str = "110m"):

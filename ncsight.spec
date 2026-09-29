@@ -102,6 +102,8 @@ for pkg in ("cartopy", "cmocean", "cmcrameri", "pyproj", "netCDF4", "cftime"):
 # 2) 隐式导入（PyInstaller 静态分析抓不到的）
 # ----------------------------------------------------------------------
 hiddenimports = [
+    "shapefile",   # pyshp：读 Natural Earth，避免在渲染线程里创建 pyproj CRS
+    
     # 界面
     "PySide6.QtCore", "PySide6.QtGui", "PySide6.QtWidgets", "PySide6.QtSvg",
     "PySide6.QtSvgWidgets", "PySide6.QtPrintSupport",

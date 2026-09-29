@@ -58,17 +58,30 @@ def _apply(fd: FieldData, keep: np.ndarray, note: str) -> FieldData:
 def _land_geometries(resolution: str = "110m"):
     try:
         from cartopy.io import shapereader
+        from .overlay import read_shapefile_parts
         shp = shapereader.natural_earth(resolution=resolution,
                                         category="physical", name="land")
-        return list(shapereader.Reader(shp).geometries())
+        # 用 pyshp 读坐标，避免在工作线程里创建 pyproj CRS（会段错误闪退）
+        return read_shapefile_parts(shp)
     except Exception:                                   # noqa: BLE001
         return []
 
 
 def _paths_from_geometries(geoms) -> List:
+    """
+    把几何体转成 matplotlib Path 列表。
+
+    现在 geoms 通常是 **坐标数组列表**（由 pyshp 读出，见
+    overlay.read_shapefile_parts）；也兼容 shapely 几何体对象，
+    以防别处还传旧的进来。
+    """
     from matplotlib.path import Path
     paths = []
     for g in geoms:
+        if isinstance(g, np.ndarray):
+            if g.ndim == 2 and g.shape[0] >= 3:
+                paths.append(Path(g))
+            continue
         parts = g.geoms if hasattr(g, "geoms") else [g]
         for p in parts:
             try:
@@ -134,11 +147,10 @@ def shapefile_mask(fd: FieldData, shp_path: str,
     if not os.path.exists(shp_path):
         return fd
     try:
-        from cartopy.io import shapereader
-        geoms = list(shapereader.Reader(shp_path).geometries())
+        from .overlay import shapefile_paths
+        paths = shapefile_paths(shp_path)
     except Exception:                                   # noqa: BLE001
         return fd
-    paths = _paths_from_geometries(geoms)
     if not paths:
         return fd
     pts = _grid_points(fd)
