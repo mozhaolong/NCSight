@@ -12,7 +12,7 @@ NCSight 版本信息的唯一来源（single source of truth）。
   PATCH  向后兼容的缺陷修复
 """
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 # 发布阶段：dev / alpha / beta / rc / stable
 __stage__ = "dev"
