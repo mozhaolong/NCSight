@@ -29,9 +29,10 @@ from typing import Dict, List, Optional
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
-                               QMainWindow, QMessageBox, QPushButton,
-                               QScrollArea, QSizePolicy, QSplitter, QStatusBar,
-                               QToolBar, QVBoxLayout, QWidget, QButtonGroup)
+                               QMainWindow, QMessageBox, QProgressBar,
+                               QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QStatusBar, QToolBar, QVBoxLayout,
+                               QWidget, QButtonGroup)
 
 from ..config import Session, load_prefs, save_prefs
 from ..core.plot.base import PlotSpec, render
