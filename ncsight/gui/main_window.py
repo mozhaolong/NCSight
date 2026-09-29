@@ -72,6 +72,7 @@ class MainWindow(QMainWindow):
         self.renderer = RenderService(self)
         self.renderer.done.connect(self._on_render_done)
         self.renderer.busyChanged.connect(self._on_render_busy)
+        self.renderer.progress.connect(self._on_render_progress)
 
         self._build_ui()
         self._build_menus()
@@ -291,6 +292,29 @@ class MainWindow(QMainWindow):
         self.coord_label.setMinimumWidth(420)
         self.coord_label.setStyleSheet("color:%s;font-size:12px;" % UI["text"])
         sb.addWidget(self.coord_label, 1)
+
+        # 进度条：算几百个文件的时序指标时要让用户看到「到哪了」，
+        # 否则界面只是安静地卡着，完全无法判断是在干活还是死了。
+        self.progress_label = QLabel("")
+        self.progress_label.setStyleSheet(
+            "color:%s;font-size:12px;" % UI["text_muted"])
+        self.progress_label.setVisible(False)
+        sb.addPermanentWidget(self.progress_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFixedWidth(190)
+        self.progress_bar.setFixedHeight(16)
+        self.progress_bar.setStyleSheet(
+            "QProgressBar{border:1px solid %s;border-radius:3px;"
+            "background:%s;color:%s;font-size:11px;text-align:center;}"
+            "QProgressBar::chunk{background:%s;border-radius:2px;}"
+            % (UI["border"], UI["panel"], UI["text"], UI["accent"]))
+        self.progress_bar.setVisible(False)
+        sb.addPermanentWidget(self.progress_bar)
+
         self.hint_label = QLabel("")
         self.hint_label.setStyleSheet("color:%s;font-size:12px;" % UI["text_muted"])
         sb.addPermanentWidget(self.hint_label)
@@ -298,6 +322,39 @@ class MainWindow(QMainWindow):
         v.setStyleSheet("color:%s;font-size:12px;padding-right:8px;" % UI["text_muted"])
         v.setToolTip(version_info()["milestone"])
         sb.addPermanentWidget(v)
+
+    # ------------------------------------------------------------------
+    def _on_render_progress(self, done: int, total: int, msg: str = "") -> None:
+        """刷新进度条。没有进度信息的渲染（地图等）走不确定模式。"""
+        try:
+            if total <= 0:
+                self.progress_bar.setRange(0, 0)        # 不确定：滚动条动画
+                self.progress_bar.setTextVisible(False)
+            else:
+                self.progress_bar.setRange(0, int(total))
+                self.progress_bar.setValue(max(0, min(int(done), int(total))))
+                self.progress_bar.setTextVisible(True)
+                self.progress_bar.setFormat("%p%  %v/%m")
+            if msg:
+                self.progress_label.setText(msg)
+            if self._series_panel is not None and total > 0:
+                self._series_panel.report_progress(done, total, msg)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _show_progress(self, on: bool, indeterminate: bool = True) -> None:
+        try:
+            self.progress_bar.setVisible(bool(on))
+            self.progress_label.setVisible(bool(on))
+            if on and indeterminate and self.progress_bar.maximum() == 0:
+                pass
+            if not on:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(0)
+                self.progress_bar.setTextVisible(True)
+                self.progress_label.setText("")
+        except Exception:                               # noqa: BLE001
+            pass
 
     def _restore_geometry(self) -> None:
         w = self._prefs.get("window") or {}
@@ -537,7 +594,7 @@ class MainWindow(QMainWindow):
         if self._source is None:
             return
         spec = self._collect_spec()
-        spec = spec.clone(screen_cells=self._screen_cells())
+        spec = spec.clone(screen_cells=self._screen_cells(spec))
         self._render_seq += 1
         # 时序/谱：数据源是一批文件；其余图型用当前激活的那个数据集
         if spec.kind in ("series", "spectrum") and self._series_paths:
@@ -590,7 +647,7 @@ class MainWindow(QMainWindow):
         except Exception:                               # noqa: BLE001
             pass
 
-    def _screen_cells(self) -> int:
+    def _screen_cells(self, spec=None) -> int:
         """
         屏幕渲染的格点上限 ≈ 0.8 × 画布像素数。
 
@@ -602,11 +659,21 @@ class MainWindow(QMainWindow):
         照着算会得到一张过分粗糙的图。
         """
         w, h = self.plot_view.canvas_size()
-        return max(250_000, int(w * h * 0.8))
+        budget = max(250_000, int(w * h * 0.8))
+        # 投影图里每个格点的四个角都要经 cartopy 做一次投影变换，
+        # 单位格点的代价比等距圆柱高好几倍（实测 2~6 秒 vs 0.5 秒）。
+        # 所以投影图把预算收紧 —— 视觉上看不出差别，但能省掉几秒等待。
+        proj = getattr(spec, "projection", "") or ""
+        if proj not in ("", "PlateCarree"):
+            budget = max(150_000, int(budget * 0.45))
+        return budget
 
     def _on_render_busy(self, busy: bool) -> None:
         if busy:
             self.hint_label.setText("正在渲染…")
+            self._show_progress(True)
+        else:
+            self._show_progress(False)
         try:
             if busy and not self._cursor_busy:
                 QApplication.setOverrideCursor(Qt.BusyCursor)

@@ -298,3 +298,12 @@ class TimeSeriesPanel(PanelBase):
 
     def report(self, text: str) -> None:
         self.status.setText(text)
+
+    def report_progress(self, done: int, total: int, msg: str = "") -> None:
+        """把主窗口收到的进度也回显到面板上 —— 面板离眼睛更近。"""
+        if total > 0:
+            self.status.setText("%s  （%d/%d，%.0f%%）"
+                                % (msg, done, total,
+                                   100.0 * done / max(1, total)))
+        else:
+            self.status.setText(msg)

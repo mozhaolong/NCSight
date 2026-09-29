@@ -45,6 +45,16 @@ htmlcov/
 _smoke/
 _smoke_core.py
 _smoke_gui.py
+_v3.txt
+_v2.txt
+_g2.txt
+_g.txt
+_o.txt
+_verify_progress.py
+_verify_perf2.py
+_probe_gui2.py
+_probe_gui_overlay.py
+_probe_overlay.py
 _msg.txt
 _smoke_multi.py
 _series_test/

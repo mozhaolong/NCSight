@@ -35,6 +35,8 @@ class RenderWorker(QObject):
 
     #: (req_id, result_or_None, error_text)
     done = Signal(int, object, str)
+    #: (已完成的步数, 总步数, 说明文字) —— 从子线程发回，主线程刷新进度条
+    progress = Signal(int, int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -51,12 +53,19 @@ class RenderWorker(QObject):
         result = None
         error = ""
         tb = ""
+
+        def _report(done, total, msg=""):
+            try:
+                self.progress.emit(int(done), int(total), str(msg))
+            except Exception:                           # noqa: BLE001
+                pass
+
         try:
             if isinstance(target, (list, tuple)):
-                result = render(spec, list(target))
+                result = render(spec, list(target), progress=_report)
             else:
                 src = self._ensure_source(target)
-                result = render(spec, src)
+                result = render(spec, src, progress=_report)
         except Exception as exc:                        # noqa: BLE001
             error = "%s: %s" % (type(exc).__name__, exc)
             tb = traceback.format_exc()
@@ -102,6 +111,7 @@ class RenderService(QObject):
 
     done = Signal(int, object, str)
     busyChanged = Signal(bool)
+    progress = Signal(int, int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -113,6 +123,7 @@ class RenderService(QObject):
         # 主线程 emit -> 子线程 slot（队列连接）
         self._submit = _SubmitBridge(self._worker)
         self._worker.done.connect(self._on_done)
+        self._worker.progress.connect(self._on_progress)
 
         self._thread.start()
         self._busy = False
@@ -132,6 +143,11 @@ class RenderService(QObject):
         self._current_id = req_id
         self.busyChanged.emit(True)
         self._submit.requested.emit(req_id, path, spec)
+
+    def _on_progress(self, done: int, total: int, msg: str) -> None:
+        # 过期请求的进度不要刷到界面上，否则进度条会来回跳
+        if self._busy:
+            self.progress.emit(done, total, msg)
 
     def _on_done(self, req_id: int, result: object, error: str) -> None:
         self._busy = False

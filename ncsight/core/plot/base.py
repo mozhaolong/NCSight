@@ -322,7 +322,7 @@ def make_cmap_norm(data: FieldData, spec: PlotSpec,
 
 
 def render(spec: PlotSpec, source,
-           fig=None, ax=None) -> RenderResult:
+           fig=None, ax=None, progress=None) -> RenderResult:
     """
     唯一渲染入口。根据 spec.kind 分发到具体图型模块。
 
@@ -336,7 +336,8 @@ def render(spec: PlotSpec, source,
     # 而不是单个 NcSource（也没有 variables 表可以查），所以最先分流。
     if kind in ("series", "spectrum"):
         from . import series_plot
-        return series_plot.render(spec, source, fig=fig, ax=ax)
+        return series_plot.render(spec, source, fig=fig, ax=ax,
+                                  progress=progress)
 
     style.apply_theme(base_fontsize=spec.fontsize)
 

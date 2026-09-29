@@ -150,6 +150,94 @@ def _add_shapefile_cartopy(ax, path: str, color: str, width: float) -> bool:
 _plain_cache = {}
 
 
+_clip_cache = {}
+
+
+def simplify_polyline(pts: np.ndarray, tol: float) -> np.ndarray:
+    """
+    按容差抽稀一条折线。优先用 shapely 的 Douglas-Peucker（保形最好），
+    没有 shapely 就退化成「按累计弧长等距取样」。
+
+    为什么要抽稀：投影图里每个顶点都要经 cartopy 做一次投影变换。
+    10m 海岸线有 41 万个顶点，屏幕上一条线最多占两三个像素，
+    绝大多数的点根本画不出来 —— 抽稀掉它们纯粹是省时间。
+    """
+    if tol <= 0 or pts is None or len(pts) < 3:
+        return pts
+    try:
+        from shapely.geometry import LineString
+        g = LineString(pts).simplify(tol, preserve_topology=False)
+        out = np.asarray(g.coords, dtype="float64")
+        if out.ndim == 2 and len(out) >= 2:
+            return out
+        return pts
+    except Exception:                                   # noqa: BLE001
+        pass
+    # 退化方案：按累计弧长等距取样（向量化，很快）
+    try:
+        d = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+        cum = np.concatenate(([0.0], np.cumsum(d)))
+        if cum[-1] <= tol:
+            return pts[[0, -1]]
+        idx = np.searchsorted(cum, np.arange(0.0, cum[-1], tol), side="left")
+        idx = np.unique(np.clip(np.append(idx, len(pts) - 1), 0, len(pts) - 1))
+        return pts[idx] if idx.size >= 2 else pts
+    except Exception:                                   # noqa: BLE001
+        return pts
+
+
+def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
+    """
+    按视野范围过滤线段 + 按容差抽稀。
+
+    **为什么必须做**：10m 海岸线有 4133 条线段、41 万个顶点。只看 30°x30°
+    的区域时，99% 的线段在视野外；剩下的顶点也绝大多数细于一个屏幕像素。
+    但 matplotlib（尤其经 cartopy 投影时）仍要逐个处理 ——
+    实测切一次高精度底图要 6~20 秒，几乎全耗在这上面。
+    """
+    if not bbox or len(bbox) != 4:
+        return segs
+    key = ((id(segs),) + tuple(round(float(b), 3) for b in bbox)
+           + (round(pad, 2), round(tol, 5)))
+    hit = _clip_cache.get(key)
+    if hit is not None:
+        return hit
+
+    lon0, lon1 = sorted((float(bbox[0]), float(bbox[1])))
+    lat0, lat1 = sorted((float(bbox[2]), float(bbox[3])))
+    out = []
+    for s in segs:
+        try:
+            x0 = float(np.min(s[:, 0])); x1 = float(np.max(s[:, 0]))
+            y0 = float(np.min(s[:, 1])); y1 = float(np.max(s[:, 1]))
+        except Exception:                               # noqa: BLE001
+            continue
+        if x1 < lon0 - pad or x0 > lon1 + pad:
+            continue
+        if y1 < lat0 - pad or y0 > lat1 + pad:
+            continue
+        out.append(simplify_polyline(s, tol) if tol > 0 else s)
+
+    # 缓存别无限涨
+    if len(_clip_cache) > 64:
+        _clip_cache.clear()
+    _clip_cache[key] = out
+    return out
+
+
+def view_tolerance(bbox, target_px: int = 1400) -> float:
+    """
+    由视野跨度推出「一个屏幕像素对应多少度」，作为抽稀容差。
+
+    抽稀到亚像素级就够了 —— 再细的顶点画不出来，只会拖慢投影变换。
+    """
+    if not bbox or len(bbox) != 4 or target_px <= 0:
+        return 0.0
+    span = max(abs(float(bbox[1]) - float(bbox[0])),
+               abs(float(bbox[3]) - float(bbox[2])), 1e-6)
+    return span / float(target_px)
+
+
 def natural_earth_segments(resolution: str, category: str, name: str):
     """
     读一个 Natural Earth 图层，缓存成 [(N,2) 坐标数组]。
@@ -182,7 +270,7 @@ def natural_earth_segments(resolution: str, category: str, name: str):
     return segs
 
 
-def add_overlays_projected(ax, spec: OverlaySpec, src_crs) -> None:
+def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
     """
     给投影图（cartopy GeoAxes）叠加底图。
 
@@ -206,7 +294,9 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs) -> None:
                        spec.line_width * 0.6, "#6b7280"))
 
     for category, name, width, color in layers:
-        segs = natural_earth_segments(spec.resolution, category, name)
+        segs = clip_segments(
+            natural_earth_segments(spec.resolution, category, name), bbox,
+            tol=view_tolerance(bbox))
         if not segs:
             continue
         ax.add_collection(LineCollection(
@@ -235,7 +325,7 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs) -> None:
             pass
 
 
-def add_overlays_plain(ax, spec: OverlaySpec) -> None:
+def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
     """
     在普通 matplotlib Axes 上画海岸线。用于等距圆柱投影的快速路径。
     直接读 Natural Earth shapefile，不走 cartopy 的投影引擎。
@@ -280,6 +370,7 @@ def add_overlays_plain(ax, spec: OverlaySpec) -> None:
             except Exception:                           # noqa: BLE001
                 segs = []
             _plain_cache[key] = segs
+        segs = clip_segments(segs, bbox, tol=view_tolerance(bbox))
         if not segs:
             continue
         # ★ 用 LineCollection 一次画完，而不是每条折线一个 ax.plot ★

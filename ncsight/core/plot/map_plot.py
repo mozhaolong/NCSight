@@ -104,9 +104,31 @@ def _apply_data_masks(fd, spec: PlotSpec, source=None):
     return fd
 
 
+def _masks_active(spec: PlotSpec) -> bool:
+    """是否有掩膜需要读辅助变量（质量标记等）。"""
+    return bool(spec.mask_land or spec.mask_polygon or spec.mask_shapefile
+                or spec.mask_range or spec.quality_var)
+
+
 def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
-    fd = source.read_field(spec.variable, spec.select)
-    fd = subset_bbox(fd, spec.bbox)
+    # ★ 只从磁盘读需要的那一块 ★
+    # 屏幕渲染前先算「该读哪一块 + 用什么步长」。不做这一步的话，看一个
+    # 30°x30° 的小区域也要先把整幅 4320x8640 读进内存（解包后约 300 MB）
+    # 再裁掉 —— 既慢又吃内存，是界面卡顿与内存暴涨的主要来源。
+    #
+    # 开了掩膜就退回全读：掩膜要读质量标记等辅助变量，形状必须与主数据
+    # 严格一致，这种地方不做冒险的优化。
+    window = None
+    if int(spec.screen_cells or 0) > 0 and not _masks_active(spec):
+        try:
+            window = source.plan_read_window(spec.variable, spec.bbox,
+                                             int(spec.screen_cells))
+        except Exception:                               # noqa: BLE001
+            window = None
+
+    fd = source.read_field(spec.variable, spec.select, window=window)
+    if window is None:
+        fd = subset_bbox(fd, spec.bbox)
     fd = _apply_data_masks(fd, spec, source)
 
     # 数据可能不在经纬网格上（比如 (time, lat) 被当成 map）— 兜底退回折线
@@ -119,9 +141,9 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
     palette = get_palette_array(source)
     cmap, norm, (vmin, vmax) = make_cmap_norm(fd, spec, palette)
 
-    # 屏幕降采样：GUI 会把 screen_cells 设成画布像素数；
-    # 命令行/导出保持 0 即全分辨率。实测 3732 万格点 13.4 秒 → 58 万格点 0.25 秒。
-    fd = prepare_field(fd, spec)
+    # 已经按屏幕预算读过了就不必再降采样一次
+    if window is None:
+        fd = prepare_field(fd, spec)
 
     geo = fd.x_role is AxisRole.LON or fd.y_role is AxisRole.LAT
     projection = spec.projection or "PlateCarree"
@@ -163,7 +185,7 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax):
         except Exception:                               # noqa: BLE001
             pass
 
-    add_overlays_plain(ax, spec.overlays)
+    add_overlays_plain(ax, spec.overlays, bbox=spec.bbox)
 
     if spec.show_grid and geo:
         ax.grid(True, color=style.COLORS["grid"], linewidth=0.5, alpha=0.9, zorder=1)
@@ -242,7 +264,7 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection, fig)
 
     # 用预读好的折线集合叠加底图，而不是 ax.coastlines()/add_feature ——
     # 后者的 FeatureArtist 会在每次绘制时重新投影几何体，占掉近一秒主线程卡顿。
-    add_overlays_projected(ax, spec.overlays, src_crs)
+    add_overlays_projected(ax, spec.overlays, src_crs, bbox=spec.bbox)
 
     if spec.show_grid:
         try:

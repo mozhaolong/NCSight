@@ -105,6 +105,34 @@ def is_colortable(name: str, shape: Sequence[int]) -> bool:
     return False
 
 
+def _index_range(axis, lo: float, hi: float) -> tuple:
+    """
+    在一维坐标轴上找 [lo, hi] 对应的索引范围，自动兼容递增与递减。
+
+    真实 L3 产品的纬度是**递减**的（90 → -90），不能直接 searchsorted，
+    否则区域会取反。
+    """
+    a = np.asarray(axis, dtype="float64").ravel()
+    n = a.size
+    if n == 0:
+        return 0, 0
+    if lo > hi:
+        lo, hi = hi, lo
+    if a[0] <= a[-1]:
+        i0 = int(np.searchsorted(a, lo, side="left"))
+        i1 = int(np.searchsorted(a, hi, side="right"))
+    else:
+        b = a[::-1]                                  # 反成递增再查
+        j0 = int(np.searchsorted(b, lo, side="left"))
+        j1 = int(np.searchsorted(b, hi, side="right"))
+        i0, i1 = n - j1, n - j0
+    i0 = max(0, min(i0, n))
+    i1 = max(0, min(i1, n))
+    if i1 <= i0:
+        return 0, n
+    return i0, i1
+
+
 class NcSource:
     """一个 netCDF 数据集 = Panoply 的 NcDataset。"""
 
@@ -324,25 +352,31 @@ class NcSource:
             np.add(arr, vi.add_offset, out=arr)
         return arr
 
-    def read_raw(self, name: str, select: Optional[Dict[str, int]] = None) -> np.ndarray:
+    def read_raw(self, name: str, select: Optional[Dict[str, int]] = None,
+                 window: Optional[Dict[str, tuple]] = None) -> np.ndarray:
         """
         读一个变量（可选沿非绘图维切片），返回解包后的 ndarray。
 
-        规则：**最后两维是绘图平面，完整读取**；更前面的维度按 select 取索引
-        （缺省取 0）。这样 (time, lat, lon) 会返回 (lat, lon)，而 (lat, lon)
-        本身就完整返回，不会被误索引成标量。
+        规则：**最后两维是绘图平面**；更前面的维度按 select 取索引（缺省取 0）。
+        这样 (time, lat, lon) 会返回 (lat, lon)，而 (lat, lon) 本身就完整返回。
+
+        `window` 可以限制绘图维的读取范围与步长：`{维度名: (start, stop, step)}`。
+        传了它就只有那一块会被从磁盘读出来 —— 这是把「全球 4320x8640 全读进内存
+        再扔掉 98%」变成「只读需要的那一块」的关键。
         """
         if name not in self.ds.variables:
             raise NcSourceError("变量不存在：%s" % name)
         var = self.ds.variables[name]
         vi = self.variables[name]
         select = select or {}
+        window = window or {}
 
         n_plot = min(2, var.ndim)
         idx: List[Any] = []
         for i, dim in enumerate(var.dimensions):
             if i >= var.ndim - n_plot:
-                idx.append(slice(None))
+                w = window.get(dim)
+                idx.append(slice(*w) if w else slice(None))
             else:
                 idx.append(int(select.get(dim, 0)))
 
@@ -353,11 +387,56 @@ class NcSource:
             var.set_auto_maskandscale(True)
         return self._decode(raw, vi)
 
+    # ------------------------------------------------------------------
+    def plan_read_window(self, name: str, bbox=None, max_cells: int = 0
+                         ) -> Optional[Dict[str, tuple]]:
+        """
+        算出「该从磁盘读哪一块、用什么步长」。
+
+        没有这一步的话，看一个 30°x30° 的小区域也要先把整幅 4320x8640
+        （解包后约 300 MB）读进内存再裁掉 —— 既慢又吃内存，是界面卡顿的主要来源。
+
+        返回 `{维度名: (start, stop, step)}`，拿不到就返回 None（调用方走全读）。
+        """
+        vi = self.variables.get(name)
+        if vi is None or not vi.dims or len(vi.dims) < 2:
+            return None
+        y_dim, x_dim = vi.dims[-2], vi.dims[-1]
+        x = self.read_axis(x_dim)
+        y = self.read_axis(y_dim)
+        if x is None or y is None or x.size < 2 or y.size < 2:
+            return None
+
+        xs, xe = 0, int(x.size)
+        ys, ye = 0, int(y.size)
+        if bbox and len(bbox) == 4:
+            try:
+                xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
+                ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
+            except Exception:                           # noqa: BLE001
+                xs, xe, ys, ye = 0, int(x.size), 0, int(y.size)
+
+        ny, nx = ye - ys, xe - xs
+        if ny < 2 or nx < 2:
+            return None
+
+        sy = sx = 1
+        if max_cells and max_cells > 0:
+            from .grid import coarsen_strides
+            sy, sx = coarsen_strides(ny, nx, int(max_cells))
+        if (sy, sx) == (1, 1) and (xs, xe, ys, ye) == (0, int(x.size), 0, int(y.size)):
+            return None                                 # 本来就整幅，不必包一层
+        return {y_dim: (ys, ye, sy), x_dim: (xs, xe, sx)}
+
     def read_field(self, name: str,
-                   select: Optional[Dict[str, int]] = None) -> FieldData:
+                   select: Optional[Dict[str, int]] = None,
+                   window: Optional[Dict[str, tuple]] = None) -> FieldData:
         """
         读出一个二维场。对多维变量，非绘图维按 `select` 取索引（默认 0）。
         返回的 FieldData 已经把 packed 数据解成物理量、缺失值转成 NaN。
+
+        `window` 见 `read_raw` —— 传 `plan_read_window()` 的结果，
+        就只从磁盘读屏幕真正需要的那一块。
         """
         vi = self.variables.get(name)
         if vi is None:
@@ -367,7 +446,7 @@ class NcSource:
             raise NcSourceError("变量 %s 无法识别为可绘图类型（dims=%s）"
                                 % (name, vi.dims))
 
-        vals = self.read_raw(name, select)
+        vals = self.read_raw(name, select, window=window)
         dims = vi.dims
 
         if vals.ndim == 1:
@@ -394,6 +473,14 @@ class NcSource:
         y_dim, x_dim = dims[-2], dims[-1]
         x = self.read_axis(x_dim)
         y = self.read_axis(y_dim)
+        # 坐标轴要用同一个窗口切，否则长度对不上（pcolormesh 会直接报错）
+        if window:
+            wx = window.get(x_dim)
+            wy = window.get(y_dim)
+            if wx:
+                x = x[wx[0]:wx[1]:wx[2]]
+            if wy:
+                y = y[wy[0]:wy[1]:wy[2]]
         if x.size != vals.shape[1]:
             x = np.arange(vals.shape[1], dtype="float64")
         if y.size != vals.shape[0]:

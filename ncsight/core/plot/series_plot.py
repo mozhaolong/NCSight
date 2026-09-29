@@ -39,7 +39,7 @@ def _c(key: str, default: str = "#334155") -> str:
         return default
 
 
-def _load_series(spec: PlotSpec, source) -> TimeSeries:
+def _load_series(spec: PlotSpec, source, progress=None, n_ind: int = 0) -> TimeSeries:
     """把各种形态的输入统一成一条 TimeSeries。"""
     if isinstance(source, TimeSeries):
         return source
@@ -56,14 +56,35 @@ def _load_series(spec: PlotSpec, source) -> TimeSeries:
         max_cells=int(spec.max_cells or 400_000),
         select=spec.select,
     )
-    ts = sb.build()
+    # 进度：读文件占前 80%，算指标占后 20% —— 合成一条单调的进度条
+    total = max(1, len(sb.paths) + int(n_ind))
+    if progress is not None:
+        progress(0, total, "准备读取 %d 个文件…" % len(sb.paths))
+
+        def _cb(i, n, name):
+            progress(min(i, n), total, "读取 %d/%d：%s" % (i, n, name))
+    else:
+        _cb = None
+    ts = sb.build(progress=_cb)
     ts.meta["builder_warnings"] = list(sb.warnings)
     return ts
 
 
-def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
-    ts = _load_series(spec, source)
-    inds = ind_mod.compute_many(list(spec.indicators or []), ts)
+def render(spec: PlotSpec, source, fig=None, ax=None,
+           progress=None) -> RenderResult:
+    keys = list(spec.indicators or [])
+    ts = _load_series(spec, source, progress=progress, n_ind=len(keys))
+
+    if progress is not None:
+        n_files = len(getattr(source, "paths", []) or [])
+        total = max(1, (ts.meta.get("n_files") or n_files) + len(keys))
+        for k, key in enumerate(keys):
+            progress(total - len(keys) + k, total,
+                     "计算指标 %d/%d：%s" % (k + 1, len(keys),
+                                             ind_mod.indicator_title(key)))
+    inds = ind_mod.compute_many(keys, ts)
+    if progress is not None:
+        progress(total, total, "绘制…")
 
     # 叠加型进主面板，其余各自一块
     overlays = [r for r in inds if r.overlay and r.kind in ("line", "bars")]

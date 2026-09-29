@@ -303,8 +303,19 @@ class SeriesBuilder:
             try:
                 if not variable:
                     variable = self.pick_variable([src])
-                fd = src.read_field(variable, self.select)
-                fd = self._spatial_subset(fd)
+
+                # ★ 按窗口读 ★
+                # 时序通常只关心一个区域。不这么做的话，每个文件都要先把
+                # 整幅全球场读进内存（4320x8640 解包后约 300 MB）再裁掉 99%，
+                # 几百个文件下来又慢又吃内存。
+                window = None
+                try:
+                    window = src.plan_read_window(variable, self.region,
+                                                  self.max_cells)
+                except Exception:                       # noqa: BLE001
+                    window = None
+                fd = src.read_field(variable, self.select, window=window)
+                fd = self._spatial_subset(fd, already_windowed=bool(window))
 
                 # 时间：① 文件内 time 变量  ② 文件名  ③ 序号
                 t_arr = decode_time_axis(src)
@@ -370,13 +381,14 @@ class SeriesBuilder:
         return ts
 
     # ------------------------------------------------------------------
-    def _spatial_subset(self, fd):
+    def _spatial_subset(self, fd, already_windowed: bool = False):
         """裁到指定区域/点，并按固定上限降采样（跨文件步长一致）。"""
         from .grid import coarsen_field, subset_bbox
 
         # ★ 先降采样再裁切：这样所有文件用的是同一个步长，
         #   各时次的空间权重完全一致，序列才可比。
-        if self.max_cells > 0:
+        # 已经按窗口读过（区域与步长都定好了）就不用重复做。
+        if self.max_cells > 0 and not already_windowed:
             fd = coarsen_field(fd, self.max_cells)
 
         if self.point is not None and fd.x is not None and fd.y is not None:
