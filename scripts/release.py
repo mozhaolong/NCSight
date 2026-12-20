@@ -236,6 +236,12 @@ def cmd_bump(args) -> int:
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:                           # noqa: BLE001
+                pass
     p = argparse.ArgumentParser(description="NCSight 版本发布辅助")
     sub = p.add_subparsers(dest="cmd")
 
