@@ -134,6 +134,23 @@ def _index_range(axis, lo: float, hi: float) -> tuple:
     return i0, i1
 
 
+def _open_nc_dataset(path: str):
+    """打开 netCDF 数据集；在 Windows 非 UTF-8 区域下尝试 8.3 短路径兼容中文路径。"""
+    try:
+        return nc.Dataset(path, "r")
+    except Exception as first_exc:                      # noqa: BLE001
+        if os.name == "nt" and os.path.exists(path):
+            try:
+                import ctypes
+                buf = ctypes.create_unicode_buffer(1024)
+                n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+                if n > 0 and buf.value and buf.value != path:
+                    return nc.Dataset(buf.value, "r")
+            except Exception:                           # noqa: BLE001
+                pass
+        raise first_exc
+
+
 class NcSource:
     """一个 netCDF 数据集 = Panoply 的 NcDataset。"""
 
@@ -143,7 +160,7 @@ class NcSource:
                 and not os.path.exists(self.path):
             raise NcSourceError("文件不存在：%s" % self.path)
         try:
-            self.ds = nc.Dataset(self.path, "r")
+            self.ds = _open_nc_dataset(self.path)
         except Exception as exc:                       # noqa: BLE001
             raise NcSourceError("无法打开数据集：%s\n%s" % (self.path, exc)) from exc
 

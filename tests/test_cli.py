@@ -128,13 +128,12 @@ class TestExportCommand:
 
 
 class TestBatchCommand:
-    def test_批量出图(self, sample_path, tmp_path, capsys):
+    def test_批量出图(self, sample_path, tmp_path_factory, capsys):
         import shutil
-        d = tmp_path / "data"
-        d.mkdir()
+        d = tmp_path_factory.mktemp("ncsight_batch_data")
         for i in range(2):
             shutil.copy(sample_path, str(d / ("f%d.nc" % i)))
-        outdir = str(tmp_path / "figs")
+        outdir = str(tmp_path_factory.mktemp("ncsight_batch_figs"))
         assert main(["batch", str(d), "-o", outdir, "--format", "png",
                      "--dpi", "80", "-v", "sst"]) == 0
         pngs = [f for f in os.listdir(outdir) if f.endswith(".png")]
