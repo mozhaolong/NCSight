@@ -15,9 +15,9 @@ import numpy as np
 
 from ncsight import style
 from ..detect import AxisRole
-from ..overlay import add_overlays, add_overlays_plain, cartopy_available
-from .base import (PlotSpec, RenderResult, apply_labels, attach_colorbar,
-                   get_palette_array, make_cmap_norm, make_figure)
+from ..overlay import (add_land_ocean_polys, add_overlays_plain,
+                       add_overlays_projected, cartopy_available)
+from .base import PlotSpec, RenderResult, apply_labels, make_figure
 
 
 def _find_pair(source, spec: PlotSpec):
@@ -45,18 +45,11 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
         raise ValueError("u/v 分量形状不一致：%s vs %s"
                          % (u_fd.values.shape, v_fd.values.shape))
 
-    # 背景标量场（可选）：spec.vector_variable 之外，若 spec.cmap 指定了
-    # 一个已存在的变量名，就把它作为填色背景（当前版本暂不启用，留接口）
-    bg_fd = None
-
     use_cartopy = (spec.projection != "PlateCarree") and cartopy_available()
     geo = u_fd.x_role is AxisRole.LON and u_fd.y_role is AxisRole.LAT
 
     if geo and use_cartopy:
         import cartopy.crs as ccrs
-        import cartopy.feature as cfeature
-        fd_c = u_fd
-        v_c = v_fd
         from ..grid import coarsen_field
         fd_c = coarsen_field(u_fd, max_cells=spec.max_cells)
         v_c = coarsen_field(v_fd, max_cells=spec.max_cells)
@@ -67,42 +60,39 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
         from .map_plot import _cartopy_projection
         crs = _cartopy_projection(spec.projection, spec.lon0, spec.lat0)
         ax = fig.add_subplot(111, projection=crs)
-        if spec.overlays.land or spec.overlays.ocean:
+        src_crs = ccrs.PlateCarree()
+        if spec.bbox:
             try:
-                if spec.overlays.ocean:
-                    ax.add_feature(cfeature.OCEAN.with_scale(spec.overlays.resolution),
-                                   facecolor=style.COLORS["ocean"], edgecolor="none",
-                                   zorder=1)
-                if spec.overlays.land:
-                    ax.add_feature(cfeature.LAND.with_scale(spec.overlays.resolution),
-                                   facecolor=style.COLORS["land"], edgecolor="none",
-                                   zorder=1)
+                ax.set_extent(list(spec.bbox), crs=src_crs)
             except Exception:                           # noqa: BLE001
                 pass
-        add_overlays(ax, spec.overlays)
-        _quiver(ax, fd_c, v_c, spec, transform=ccrs.PlateCarree())
+        add_land_ocean_polys(ax, spec.overlays, src_crs=src_crs,
+                             bbox=spec.bbox, zorder=1)
+        add_overlays_projected(ax, spec.overlays, src_crs, bbox=spec.bbox)
+        # 显式持有唯一矢量层（避免重复绘制两次 quiver）
+        mappable = _quiver(ax, fd_c, v_c, spec, transform=src_crs)
         if spec.show_grid:
             try:
-                gl = ax.gridlines(draw_labels=True, linewidth=0.4,
+                gl = ax.gridlines(draw_labels=spec.grid_labels, linewidth=0.4,
                                   color=style.COLORS["grid"], alpha=0.85)
-                gl.top_labels = gl.right_labels = False
+                if spec.grid_labels:
+                    gl.top_labels = gl.right_labels = False
             except Exception:                           # noqa: BLE001
                 pass
-        # 同理：显式持有矢量层，不要用 collections[-1] 猜
-        mappable = _quiver(ax, fd_c, v_c, spec, transform=ccrs.PlateCarree())
     else:
         if fig is None:
             fig = make_figure(spec)
         if ax is None:
             ax = fig.add_subplot(111)
-        add_overlays_plain(ax, spec.overlays)
-        _quiver(ax, u_fd, v_fd, spec)
+        add_land_ocean_polys(ax, spec.overlays, src_crs=None,
+                             bbox=spec.bbox, zorder=1)
+        add_overlays_plain(ax, spec.overlays, bbox=spec.bbox)
+        mappable = _quiver(ax, u_fd, v_fd, spec)
         if spec.show_grid:
             ax.grid(True, color=style.COLORS["grid"], linewidth=0.5, alpha=0.9, zorder=1)
         if geo:
             ax.set_xlim(float(np.nanmin(u_fd.x)), float(np.nanmax(u_fd.x)))
             ax.set_ylim(float(np.nanmin(u_fd.y)), float(np.nanmax(u_fd.y)))
-        mappable = None
 
     # 用 u 场作为 RenderResult.data（供统计/导出用）
     xlabel = spec.xlabel or ("经度" if u_fd.x_role is AxisRole.LON else u_fd.x_name)

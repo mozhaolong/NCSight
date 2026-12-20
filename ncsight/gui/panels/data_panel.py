@@ -7,16 +7,12 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import List
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QVBoxLayout)
 
-from ...core.detect import VarKind
 from ...core.plot.base import PLOT_KINDS
-from ..theme import UI
-from .base import PanelBase, Section, button, check, combo, label, line, spin, two_col
+from .base import PanelBase, Section, button, check, combo, label, spin, two_col
 
 
 class DataPanel(PanelBase):

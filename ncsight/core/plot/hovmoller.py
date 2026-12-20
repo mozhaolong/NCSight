@@ -19,7 +19,6 @@ from .base import (PlotSpec, RenderResult, apply_labels, attach_colorbar,
 
 def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
     fd = source.read_field(spec.variable, spec.select)
-    vi = source.variables[spec.variable]
     fd = _orient(fd, source, spec)
 
     palette = get_palette_array(source)

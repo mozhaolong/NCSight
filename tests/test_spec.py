@@ -4,9 +4,8 @@
 import json
 import os
 
-import pytest
 
-from ncsight.config import DEFAULT_PREFS, Session, load_prefs, save_prefs
+from ncsight.config import DEFAULT_PREFS, Session, load_prefs
 from ncsight.core import PlotSpec
 from ncsight.core.overlay import OverlaySpec
 

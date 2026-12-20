@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import netCDF4 as nc
@@ -58,8 +58,12 @@ class FieldData:
     @property
     def extent(self) -> Tuple[float, float, float, float]:
         """(xmin, xmax, ymin, ymax)，用于 extent 方式绘图。"""
-        return (float(np.nanmin(self.x)), float(np.nanmax(self.x)),
-                float(np.nanmin(self.y)), float(np.nanmax(self.y)))
+        xa = np.asarray(self.x, dtype="float64")
+        ya = np.asarray(self.y, dtype="float64")
+        if not np.any(np.isfinite(xa)) or not np.any(np.isfinite(ya)):
+            return (0.0, 1.0, 0.0, 1.0)
+        return (float(np.nanmin(xa)), float(np.nanmax(xa)),
+                float(np.nanmin(ya)), float(np.nanmax(ya)))
 
     @property
     def valid_count(self) -> int:
@@ -96,9 +100,6 @@ def is_colortable(name: str, shape: Sequence[int]) -> bool:
     这类变量必须排除出可制图清单，否则会被当成 (3,256) 的数据场画出来。
     """
     if name.strip().lower() in _PALETTE_NAMES:
-        return True
-    if len(shape) == 2 and (shape[0] == 3 and shape[1] >= 64) \
-            and name.strip().lower() in _PALETTE_NAMES | {"palette"}:
         return True
     if len(shape) == 2 and shape[0] == 3 and shape[1] in (64, 128, 256, 512, 1024):
         return True
@@ -164,8 +165,15 @@ class NcSource:
         # ---- 第 1 遍：识别每根轴 ----
         role_by_dim: Dict[str, AxisRole] = {}
         for name, var in ds.variables.items():
-            if var.ndim != 1:
+            if var.ndim != 1 or name not in self.dims:
                 continue
+            vals = None
+            if load_axes:
+                try:
+                    if np.issubdtype(var.dtype, np.number):
+                        vals = np.asarray(var[:], dtype="float64")
+                except Exception:                       # noqa: BLE001
+                    vals = None
             ax = classify_axis(
                 name=name,
                 units=self._attr(var, "units", ""),
@@ -173,12 +181,10 @@ class NcSource:
                 standard_name=self._attr(var, "standard_name", ""),
                 dims=var.dimensions,
                 size=var.shape[0],
-                values=np.asarray(var[:], dtype="float64") if load_axes else None,
+                values=vals,
             )
-            # 只有「同名维度」才作为坐标系轴
-            if ax.role is not AxisRole.OTHER or name in self.dims:
-                self.axes[name] = ax
-                role_by_dim[name] = ax.role
+            self.axes[name] = ax
+            role_by_dim[name] = ax.role
 
         # 维度名与变量名不一致时，用维度名再兜一次
         for dim in self.dims:
@@ -345,7 +351,10 @@ class NcSource:
         """packed 解包 + 填充值 → NaN。作用范围只在这一份副本上。"""
         arr = np.asarray(raw, dtype="float64").copy()
         if vi.fill_value is not None:
-            arr[arr == vi.fill_value] = np.nan
+            if np.isnan(vi.fill_value):
+                arr[np.isnan(arr)] = np.nan
+            else:
+                arr[arr == vi.fill_value] = np.nan
         if vi.scale_factor != 1.0:
             np.multiply(arr, vi.scale_factor, out=arr)
         if vi.add_offset != 0.0:
@@ -353,12 +362,15 @@ class NcSource:
         return arr
 
     def read_raw(self, name: str, select: Optional[Dict[str, int]] = None,
-                 window: Optional[Dict[str, tuple]] = None) -> np.ndarray:
+                 window: Optional[Dict[str, tuple]] = None,
+                 keep_dims: Optional[Sequence[str]] = None) -> np.ndarray:
         """
         读一个变量（可选沿非绘图维切片），返回解包后的 ndarray。
 
-        规则：**最后两维是绘图平面**；更前面的维度按 select 取索引（缺省取 0）。
-        这样 (time, lat, lon) 会返回 (lat, lon)，而 (lat, lon) 本身就完整返回。
+        规则：**最后两维是绘图平面**（另加 `keep_dims` 显式保留的维度）；
+        更前面的维度按 select 取索引（缺省取 0）。
+        这样 (time, lat, lon) 会返回 (lat, lon)，传入 `keep_dims=("time",)`
+        则会返回完整的 (time, lat, lon) 供合成/距平等分析使用。
 
         `window` 可以限制绘图维的读取范围与步长：`{维度名: (start, stop, step)}`。
         传了它就只有那一块会被从磁盘读出来 —— 这是把「全球 4320x8640 全读进内存
@@ -370,11 +382,12 @@ class NcSource:
         vi = self.variables[name]
         select = select or {}
         window = window or {}
+        keep = set(keep_dims or ())
 
         n_plot = min(2, var.ndim)
         idx: List[Any] = []
         for i, dim in enumerate(var.dimensions):
-            if i >= var.ndim - n_plot:
+            if i >= var.ndim - n_plot or dim in keep:
                 w = window.get(dim)
                 idx.append(slice(*w) if w else slice(None))
             else:
@@ -410,9 +423,24 @@ class NcSource:
         xs, xe = 0, int(x.size)
         ys, ye = 0, int(y.size)
         if bbox and len(bbox) == 4:
+            xa = self.axes.get(x_dim)
+            ya = self.axes.get(y_dim)
+            xr = xa.role if xa else AxisRole.OTHER
+            yr = ya.role if ya else AxisRole.OTHER
             try:
-                xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
-                ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
+                if xr is AxisRole.LON and yr is AxisRole.LAT:
+                    if float(bbox[1]) < float(bbox[0]):
+                        return None                     # 跨日界线交由 subset_bbox 拼接
+                    xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
+                    ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
+                elif xr is AxisRole.LAT and yr is AxisRole.LON:
+                    if float(bbox[1]) < float(bbox[0]):
+                        return None                     # 跨日界线交由 subset_bbox 拼接
+                    xs, xe = _index_range(x, float(bbox[2]), float(bbox[3]))
+                    ys, ye = _index_range(y, float(bbox[0]), float(bbox[1]))
+                elif xr in (AxisRole.OTHER,) and yr in (AxisRole.OTHER,):
+                    xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
+                    ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
             except Exception:                           # noqa: BLE001
                 xs, xe, ys, ye = 0, int(x.size), 0, int(y.size)
 

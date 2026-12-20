@@ -246,8 +246,7 @@ def classify_variable(name: str, dim_roles: Sequence[AxisRole],
             return VarKind.LATVERT
         if AxisRole.TIME in pair:
             return VarKind.TIMESERIES
-        return VarKind.LONLAT_FIELD if pair <= {AxisRole.LON, AxisRole.LAT,
-                                               AxisRole.OTHER} else VarKind.LONLAT_FIELD
+        return VarKind.LONLAT_FIELD
     # ndim >= 3：取最后两维作为绘图平面，其余作为可切片维度
     last = dim_roles[-1]
     prev = dim_roles[-2]
@@ -274,24 +273,41 @@ _VECTOR_PAIR_HINT = [
 
 
 def find_vector_partner(name: str, names: Sequence[str]) -> Optional[str]:
-    """找出矢量分量的配对变量（u↔v / east↔north / uo↔vo …）。"""
+    """找出矢量分量的配对变量（u↔v / U10↔V10 / east↔north / uo↔vo …，大小写不敏感）。"""
     low = name.lower()
+    by_low = {n.lower(): n for n in names}
+
     for a, b in _VECTOR_PAIR_HINT:
-        if low == a and b in names:
-            return b
-        if low == b and a in names:
-            return a
-        if low.endswith(a) and low[:-len(a)].rstrip("_") + b in names:
-            return low[:-len(a)].rstrip("_") + b
-        if low.endswith(b) and low[:-len(b)].rstrip("_") + a in names:
-            return low[:-len(b)].rstrip("_") + a
+        if low == a and b in by_low:
+            return by_low[b]
+        if low == b and a in by_low:
+            return by_low[a]
+        # 仅在有下划线分隔或长度>=2 时按后缀匹配，避免 tau↔tav 这类误配
+        if len(a) >= 2 or low.endswith("_" + a):
+            if low.endswith(a):
+                stem = low[:-len(a)]
+                cand = (stem + b) if (not stem or stem.endswith("_")) else ""
+                if cand and cand in by_low:
+                    return by_low[cand]
+        if len(b) >= 2 or low.endswith("_" + b):
+            if low.endswith(b):
+                stem = low[:-len(b)]
+                cand = (stem + a) if (not stem or stem.endswith("_")) else ""
+                if cand and cand in by_low:
+                    return by_low[cand]
+
     m = _VECTOR_BASE.match(low)
-    if m:
+    if m and (m.group(1) or m.group(2).lower() in ("u", "v")):
         stem = m.group(1).rstrip("_")
+        # 需要显式下划线或完整词，避免普通单词结尾误判
+        if stem and not low.endswith("_" + m.group(2).lower()) \
+                and m.group(2).lower() in ("u", "v"):
+            return None
         other = "v" if m.group(2).lower() in ("u", "east", "ew", "zonal") else "u"
-        cand = (stem + other) if stem else other
-        if cand in names:
-            return cand
+        for cand in (((stem + "_" + other) if stem else other),
+                     ((stem + other) if stem else other)):
+            if cand in by_low and by_low[cand] != name:
+                return by_low[cand]
     return None
 
 
@@ -326,8 +342,13 @@ def detect_suggested_range(attrs: Dict[str, object]) -> Optional[Tuple[float, fl
 def detect_fill_value(attrs: Dict[str, object]) -> Optional[float]:
     for key in ("_FillValue", "missing_value", "fill_value"):
         if key in attrs:
+            val = attrs[key]
             try:
-                return float(attrs[key])
+                if hasattr(val, "__len__") and not isinstance(val, (str, bytes)):
+                    if len(val) == 0:
+                        continue
+                    val = val[0]
+                return float(val)
             except Exception:
                 return None
     return None

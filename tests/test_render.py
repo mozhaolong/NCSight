@@ -4,7 +4,6 @@
 import matplotlib
 matplotlib.use("Agg")
 
-import numpy as np
 import pytest
 
 from ncsight.core import PlotSpec, render
@@ -90,9 +89,11 @@ class TestMaskIntegration:
         assert masked.data.valid_count < n0, "阈值掩膜应该减少有效点"
 
     def test_质量掩膜(self, source):
+        base = _render_ok(PlotSpec(variable="sst", kind="map",
+                                   preset="single"), source)
         r = _render_ok(PlotSpec(variable="sst", kind="map", quality_var="qual_sst",
-                                quality_accept="0:1", preset="single"), source)
-        assert r.data.valid_count > 0
+                                quality_accept="0:0", preset="single"), source)
+        assert 0 < r.data.valid_count < base.data.valid_count
 
 
 class TestColorbarMappable:

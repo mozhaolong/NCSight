@@ -19,11 +19,11 @@ Panoply 只会画全图，掩膜得靠外部工具。这里是它的一个明显
 from __future__ import annotations
 
 import os
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence
 
 import numpy as np
 
-from .reader import NcSource, FieldData
+from .reader import FieldData
 
 
 def _wrap(fd: FieldData, values: np.ndarray, note: str = "") -> FieldData:
@@ -185,17 +185,21 @@ def threshold_mask(fd: FieldData, vmin: Optional[float] = None,
 
 
 def quality_mask(fd: FieldData, quality_var: str = "qual_sst",
-                 accept: str = "0:2") -> FieldData:
+                 accept: str = "0:2", source=None,
+                 bbox: Optional[Sequence[float]] = None) -> FieldData:
     """
     用数据集里的质量标记变量过滤低质量像元。
     accept 形如 "0:2"（保留 0~2 级）或 "0,1,2"。
     """
-    src = getattr(fd, "_source", None)
+    src = source if source is not None else getattr(fd, "_source", None)
     if src is None:
         return fd
     if quality_var not in src.ds.variables:
         return fd
     qfd = src.read_field(quality_var, fd.select)
+    if bbox:
+        from .grid import subset_bbox
+        qfd = subset_bbox(qfd, bbox)
     q = qfd.values
     if np.asarray(q).shape != fd.values.shape:
         return fd

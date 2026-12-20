@@ -11,12 +11,10 @@
 
 from __future__ import annotations
 
-import os
-from typing import List, Optional
+from typing import Optional
 
 import matplotlib
 matplotlib.use("Agg")          # 默认无界面后端；GUI 会自行切到 Qt 后端
-import matplotlib.pyplot as plt
 from matplotlib import font_manager, rcParams
 
 # --------------------------------------------------------------------------

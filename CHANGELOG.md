@@ -21,24 +21,68 @@
 
 ---
 
+## [0.7.4] - 2026-12-20
+
+### 修复
+- **P0 崩溃与核心失效**：
+  - GUI `export_image()` 的 `_export_pending` 元组/字典不匹配导致导出图像必报 `TypeError`；同时支持导出多文件时序图、`export_data()` 同步应用掩膜
+  - `core/animate.py` 在离屏/CLI 下未挂载 `FigureCanvasAgg` 导致必崩，且复用 `Figure` 时仅 `ax.clear()` 导致色标 axes 不断叠堆（改为 `fig.clear()`）；MP4 编码自动裁剪为偶数宽高并在失败时降级 GIF
+  - `Analyzer.reduce_dim()` / `composite()` / `anomaly_vs_mean()` 在 3D+ 变量上误把前置维（如 `time`）切到 0；新增 `NcSource.read_raw(..., keep_dims=...)` 修复
+  - `resolve_colormap()` 现在正确生效 `table_path`；`read_cpt()` 自动按 z 值升序排序
+  - 线程安全加固：替换 `overlay.py` 自定义 `shapefile` 残留的 `shapereader.Reader`；`map_plot.py` / `vector.py` 陆海填充改用纯 `pyshp` + `PolyCollection`；`RenderService.shutdown()` 通过 `BlockingQueuedConnection` 在工作线程关闭句柄
+- **P1 数值与逻辑错误**：
+  - `TimeSeries.t_days()` / `t_years()` 保留秒级亚日精度，修复亚日数据功率谱周期算错 24 倍的问题；功率谱与周期标注支持小时单位
+  - `indicators._variability()` 改为在去季节后残差上估算 1 阶自相关与有效自由度 `neff` 并钳位至 `[1, N]`；`_summary()` 统计时间跨度过滤缺失点
+  - `reader.py` 仅将与维度同名的 1D 变量注册为坐标轴，避免单位为 `m` 的一维物理量（如波高 `swh(time)`）从可制图清单消失
+  - `detect.find_vector_partner()` 改为大小写不敏感匹配并收紧后缀规则，避免 `tau`/`tav` 误配；`detect_fill_value()` 兼容单元素数组/列表
+  - `core/plot/vector.py` 修复投影模式重复绘制两次 `quiver` 且底图未传 `transform` 的问题
+  - `core/plot/map_plot.py` 修复 UTM 西经/南半球参数、投影图补齐等值线/统计标注/区域 `set_extent`、并规避 ±180° 边界触发 cartopy `GeometryCollection` 异常
+  - `core/grid.py` 修复转置 `(lon, lat)` 网格与跨 180° 经线的 `subset_bbox()`
+  - `core/overlay.py` 修复只开湖泊/河流时提前返回的问题；`_cache_dir()` 优先读取 `cartopy.config`（兼容打包版离线底图）
+  - `core/series.py` 文件名日期识别扩展支持 `19xx` 年份，修复单点提取对转置网格的索引
+  - `core/plot/section.py` 修复 `invert_y` 失效及纵轴误取数据变量单位的问题
+  - `core/plot/line_plot.py` 仅在数据跨越 0 时才在纬向平均图画 `y=0` 参考线
+  - `gui/plot_view.py` 投影图拾取与框选支持坐标反算为经纬度；平移改为基于像素坐标减少抖动
+  - `core/batch.py` 默认选变量改用 `primary_field()`，批量报告补齐失败原因
+  - `gui/dialogs.py` 全部 6 个对话框（关于/导出图/导出数据/动画/批量/进度）补齐 `super().__init__(parent)` 并直接在 `self` 上构建控件，修复 PySide6 `RuntimeError` 与 `ProgressDialog` 未显示的问题
+  - `core/plot/base.py` 的 `attach_colorbar()` 将不存在的 `style.COLORS["text"]` 改为 `style.COLORS["fg"]`（顶部色标标题居中），修复自定义色标标题位置/旋转/样式被静默吞掉的问题
+  - `core/mask.py` 的 `quality_mask()` 支持显式传入 `source` 与 `bbox`，并在 `map_plot.py` 正确传递，修复质量标记掩膜静默失效的问题
+  - `core/indicators.py` 无 `scipy` 降级路径改用 `math.erfc`（修复不存在的 `np.erfc` 导致的 `AttributeError`）；`_anomaly` / `_cum_anomaly` / `_monthly_anomaly` / `_extreme` 补齐空序列保护
+  - `presets/__init__.py` 的 `save_preset()` 改为写入可写的 `user_data_dir()/presets` 并合并扫描内置+用户预设；`config.py` 的 `prefs_path()` 改为复用 `user_data_dir()`
+  - `core/plot/map_plot.py` 的 `overlay_vectors()` 先判断二维曲线网格再决定是否 `meshgrid`，避免内存爆炸
+  - `core/reader.py` 的 `plan_read_window()` 遇到跨日界线 `bbox`（`lon1 < lon0`）时交由 `grid.subset_bbox()` 正确拼接
+  - `core/series.py` 的 `SeriesBuilder.build()` 支持展开多时间步 netCDF 文件的全部时次（不再只读第 0 步）
+  - `core/analyze.py` 的 `region_mean_series()` 移除冗余整场读取并在非空间维遍历时启用窗口读取；`smooth()` 改为归一化高斯卷积以消除海岸线/云边缘 NaN 偏差
+  - `gui/main_window.py` 移除占位的「切换黑白背景」菜单；`gui/panels/analysis_panel.py` 修正不存在的 `ncsight analyze` 命令行提示
+  - `core/export.py` 的 `export_labeled_text()` 支持 `select` 参数
+- **文档与工程**：
+  - 修正 `README.md` 与 `pyproject.toml` 中的仓库 URL、本机路径与 LGPL 说明
+  - 补全 `CHANGELOG.md` 的 `0.7.1`–`0.7.3` 记录与对比链接
+  - 清理 `ruff` 静态检查问题并收紧 CI（不再吞掉 lint 退出码）
+  - 新增 `tests/test_regressions.py`（27 项回归测试覆盖上述全部 P0/P1 与复核问题）
+  - 整理工程目录：`使用说明.md` 与 `时序分析使用指南.md` 归入 `docs/`，补齐 `README.md` 导航链接
+
+---
+
 ## [0.7.3] - 2026-09-29
 
-### 计划中
-- （待补充）
+### 修复
+- 闪退根因：渲染线程内 `cartopy.io.shapereader.Reader` 创建 `pyproj.CRS` 触发段错误；改用纯 Python `pyshp` 读取 Natural Earth 与掩膜 shapefile，并补充 `ncsight.spec` 的 `hiddenimports`
 
 ---
 
 ## [0.7.2] - 2026-09-29
 
-### 计划中
-- （待补充）
+### 修复
+- 加固底图切换的潜在硬崩溃：`_swap_canvas` 销毁旧 Qt 画布前解绑并挂载纯 Agg 画布、超大折线跳过 shapely 递归抽稀、底图叠加异常兜底
+- 新增 `~/.ncsight/crash.log`（`faulthandler`）与 `--crashprobe` 复现开关
 
 ---
 
 ## [0.7.1] - 2026-09-29
 
-### 计划中
-- （待补充）
+### 修复
+- 修复 `QProgressBar` 漏导入导致主窗口构造失败的问题，并新增 `tests/test_gui_smoke.py` 回归测试
 
 ---
 
@@ -296,7 +340,16 @@ M1 · 最小可用内核与命令行：打通「读 nc → 出图 → 存文件�
 
 ---
 
-[Unreleased]: https://example.invalid/ncsight/compare/v0.7.3...HEAD
-[0.3.0]: https://example.invalid/ncsight/compare/v0.2.0...v0.3.0
-[0.2.0]: https://example.invalid/ncsight/compare/v0.1.0...v0.2.0
-[0.1.0]: https://example.invalid/ncsight/releases/tag/v0.1.0
+[Unreleased]: https://github.com/mozhaolong/NCSight/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/mozhaolong/NCSight/compare/v0.7.3...v0.7.4
+[0.7.3]: https://github.com/mozhaolong/NCSight/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/mozhaolong/NCSight/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/mozhaolong/NCSight/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/mozhaolong/NCSight/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/mozhaolong/NCSight/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/mozhaolong/NCSight/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/mozhaolong/NCSight/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/mozhaolong/NCSight/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/mozhaolong/NCSight/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/mozhaolong/NCSight/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/mozhaolong/NCSight/releases/tag/v0.1.0

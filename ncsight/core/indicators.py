@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -176,7 +177,7 @@ def mann_kendall(y: np.ndarray):
 def _norm_sf(x: float) -> float:
     if _st is not None:
         return float(_st.norm.sf(x))
-    return float(0.5 * np.erfc(x / np.sqrt(2)))
+    return float(0.5 * math.erfc(x / math.sqrt(2.0)))
 
 
 def sen_slope(t: np.ndarray, y: np.ndarray):
@@ -235,7 +236,6 @@ def seasonal_strength(ts: TimeSeries) -> float:
     good = ~np.isnan(clim)
     if good.sum() < 2 or ts.values.size < 8:
         return 0.0
-    months = ts.time.astype("datetime64[M]").astype(int) % 12 + 1
     tot = float(np.var(ts.values))
     if tot <= 0:
         return 0.0
@@ -271,6 +271,7 @@ def acf(y: np.ndarray, max_lag: int):
 # 各指标实现
 # ----------------------------------------------------------------------
 def _summary(ts: TimeSeries, **kw) -> IndicatorResult:
+    ts = _clean(ts)
     s = ts.stats()
     if not s.get("n"):
         return IndicatorResult("summary", "统计摘要", note="没有有效样本")
@@ -415,6 +416,8 @@ def _sen(ts: TimeSeries, deseasonal="auto", **kw) -> IndicatorResult:
 
 def _anomaly(ts: TimeSeries, **kw) -> IndicatorResult:
     ts = _clean(ts)
+    if not ts.values.size:
+        return IndicatorResult("anomaly", "距平序列", note="没有有效样本")
     m = float(np.mean(ts.values))
     anom = ts.values - m
     return IndicatorResult(
@@ -428,6 +431,8 @@ def _anomaly(ts: TimeSeries, **kw) -> IndicatorResult:
 
 def _cum_anomaly(ts: TimeSeries, **kw) -> IndicatorResult:
     ts = _clean(ts)
+    if not ts.values.size:
+        return IndicatorResult("cum_anomaly", "累积距平", note="没有有效样本")
     anom = ts.values - float(np.mean(ts.values))
     cum = np.cumsum(anom)
     return IndicatorResult(
@@ -535,13 +540,20 @@ def _spectrum(ts: TimeSeries, **kw) -> IndicatorResult:
             ann = "主周期 ≈ %.0f 天（≈%.1f 年）" % (peak_period, peak_period / 365.2425)
         elif peak_period >= 27:
             ann = "主周期 ≈ %.0f 天（≈%.1f 个月）" % (peak_period, peak_period / 30.4375)
+        elif peak_period < 1.0:
+            ann = "主周期 ≈ %.2f 小时" % (peak_period * 24.0)
         else:
-            ann = "主周期 ≈ %.1f 天" % peak_period
+            ann = "主周期 ≈ %.2f 天" % peak_period
     else:
         ann = ""
-    rows = [("采样间隔", "%.2f 天" % dt),
-            ("Nyquist 周期", "%.2f 天" % (2 * dt)),
-            ("最长可分辨周期", "%.1f 天" % float(period.max()) if period.size else "—")]
+    if dt < 1.0:
+        rows = [("采样间隔", "%.2f 小时" % (dt * 24.0)),
+                ("Nyquist 周期", "%.2f 小时" % (2 * dt * 24.0)),
+                ("最长可分辨周期", "%.1f 小时" % (float(period.max()) * 24.0) if period.size else "—")]
+    else:
+        rows = [("采样间隔", "%.2f 天" % dt),
+                ("Nyquist 周期", "%.2f 天" % (2 * dt)),
+                ("最长可分辨周期", "%.1f 天" % float(period.max()) if period.size else "—")]
     if np.isfinite(peak_period):
         rows.insert(0, ("峰值周期", ann.replace("主周期 ", "")))
     return IndicatorResult(
@@ -583,10 +595,13 @@ def _variability(ts: TimeSeries, **kw) -> IndicatorResult:
     clim = np.array([np.mean(y[months == m]) if np.any(months == m) else np.nan
                      for m in range(1, 13)])
     ds = y - clim[months - 1]
-    sd_ds = float(np.nanstd(ds, ddof=1)) if np.isfinite(ds).sum() > 1 else np.nan
-    a1 = acf(y, 1)[1] if n > 2 else 0.0
-    # 有效自由度（一阶自相关近似）
-    neff = n * (1 - a1) / (1 + a1) if abs(1 + a1) > 0 else float(n)
+    ds_valid = ds[np.isfinite(ds)]
+    sd_ds = float(np.std(ds_valid, ddof=1)) if ds_valid.size > 1 else np.nan
+    # 有效自由度应在去季节后的残差上估算，避免强季节循环压低 neff
+    a1_raw = float(acf(y, 1)[1]) if n > 2 else 0.0
+    a1_ds = float(acf(ds_valid, 1)[1]) if ds_valid.size > 2 else 0.0
+    a1_eff = float(np.clip(a1_ds, 0.0, 0.99))
+    neff = float(np.clip(n * (1.0 - a1_eff) / (1.0 + a1_eff), 1.0, float(n)))
     return IndicatorResult(
         "variability", "变率与有效自由度", kind="table",
         table=[
@@ -594,14 +609,17 @@ def _variability(ts: TimeSeries, **kw) -> IndicatorResult:
             ("去季节标准差", "%s %s" % (_fmt(sd_ds), ts.units)),
             ("样本数", "%d" % n),
             ("有效自由度", "%.1f（名义 %d）" % (neff, n)),
-            ("1 阶自相关", _fmt(a1, 3)),
+            ("去季节 1 阶自相关", _fmt(a1_ds, 3)),
+            ("原始 1 阶自相关", _fmt(a1_raw, 3)),
         ],
-        note="序列存在自相关时，独立样本数少于总样本数；"
-             "做显著性检验应使用有效自由度，否则容易过度显著")
+        note="有效自由度按去季节后序列的 1 阶自相关估算并限制在 [1, N]；"
+             "强季节循环下若用原始序列估算会严重低估独立样本数")
 
 
 def _monthly_anomaly(ts: TimeSeries, **kw) -> IndicatorResult:
     ts = _clean(ts)
+    if not ts.values.size:
+        return IndicatorResult("monthly_anomaly", "逐月距平", note="没有有效样本")
     key = ts.time.astype("datetime64[M]")
     uniq = np.unique(key)
     vals = np.array([float(np.mean(ts.values[key == k])) for k in uniq])
@@ -623,6 +641,8 @@ def _monthly_anomaly(ts: TimeSeries, **kw) -> IndicatorResult:
 def _extreme(ts: TimeSeries, q: float = 90.0, **kw) -> IndicatorResult:
     ts = _clean(ts)
     y = ts.values
+    if not y.size:
+        return IndicatorResult("extreme", "极值 / 超阈值统计", note="没有有效样本")
     thr_hi = float(np.percentile(y, q))
     thr_lo = float(np.percentile(y, 100 - q))
     n_hi = int(np.sum(y > thr_hi))

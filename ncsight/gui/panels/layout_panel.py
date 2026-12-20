@@ -11,8 +11,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import QVBoxLayout
 
 from ...style import FIGURE_PRESETS, FIGURE_PRESET_LABELS
-from .base import (PanelBase, Section, check, combo, label, line, spin,
-                   two_col)
+from .base import (PanelBase, Section, check, combo, label, line, spin)
 
 _PRESET_ITEMS = [(k, "%s  ·  %.1f×%.1f cm" % (FIGURE_PRESET_LABELS.get(k, k),
                                               v[0], v[1]))

@@ -24,7 +24,7 @@ from __future__ import annotations
 import traceback
 from typing import Optional
 
-from PySide6.QtCore import QObject, QThread, Signal, Slot
+from PySide6.QtCore import QMetaObject, QObject, Qt, QThread, Signal, Slot
 
 from ..core.plot.base import PlotSpec, render
 from ..core.reader import NcSource
@@ -170,13 +170,20 @@ class RenderService(QObject):
 
     # ------------------------------------------------------------------
     def shutdown(self) -> None:
-        """关闭窗口时调用：让工作对象释放文件句柄并停掉线程。"""
-        try:
-            self._worker.shutdown()
-        except Exception:                               # noqa: BLE001
-            pass
-        self._thread.quit()
-        self._thread.wait(3000)
+        """关闭窗口时调用：在工作线程内释放文件句柄并停掉线程，避免并发 close。"""
+        if self._thread.isRunning():
+            try:
+                QMetaObject.invokeMethod(
+                    self._worker, "shutdown", Qt.BlockingQueuedConnection)
+            except Exception:                           # noqa: BLE001
+                pass
+            self._thread.quit()
+            self._thread.wait(3000)
+        else:
+            try:
+                self._worker.shutdown()
+            except Exception:                           # noqa: BLE001
+                pass
 
 
 class _SubmitBridge(QObject):

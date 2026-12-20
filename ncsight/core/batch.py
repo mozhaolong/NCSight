@@ -22,9 +22,8 @@ from __future__ import annotations
 
 import glob
 import os
-import traceback
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 from .plot.base import PlotSpec, render
 from .reader import NcSource
@@ -122,9 +121,9 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
     for path in paths:
         try:
             with NcSource(path) as src:
+                _primary = src.primary_field()
                 variables = list(over_variables) if over_variables else \
-                    [spec_template.variable or (src.plottable()[0].name
-                                                if src.plottable() else "")]
+                    [spec_template.variable or (_primary.name if _primary else "")]
                 for var in variables:
                     if over_dim and var in src.variables \
                             and over_dim in src.variables[var].dims:
@@ -181,7 +180,8 @@ def write_batch_report(result: BatchResult, path: str) -> str:
         fh.write("%-10s %-12s %s\n" % ("状态", "耗时(s)", "输出"))
         fh.write("-" * 70 + "\n")
         for it in result.items:
-            fh.write("%-10s %-12.2f %s\n"
+            err = ("  (%s)" % it.error) if (not it.ok and it.error) else ""
+            fh.write("%-10s %-12.2f %s%s\n"
                      % ("OK" if it.ok else "FAIL", it.elapsed,
-                        it.out_path or it.source_path))
+                        it.out_path or it.source_path, err))
     return path

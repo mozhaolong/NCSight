@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
 
 import numpy as np
 
@@ -41,9 +40,8 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
         # 垂向廓线：数值在横轴，深度在纵轴
         xs = vals.ravel()
         ys = np.asarray(fd.y).ravel()
-        xlabel = _role_label(AxisRole.OTHER, fd.name)
-        ylabel = _role_label(AxisRole.VERT, fd.y_name or fd.y_name)
         xlabel = fd.caption
+        ylabel = _role_label(AxisRole.VERT, fd.y_name)
     elif vi.ndim == 1:
         xs = np.asarray(fd.x).ravel()
         ys = vals.ravel()
@@ -125,7 +123,8 @@ def render_zonal(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
             linewidth=spec.line_width,
             marker="o" if spec.marker else None, markersize=3.0,
             markerfacecolor="white", markeredgewidth=0.8, zorder=5)
-    ax.axhline(0, color=style.COLORS["spine"], linewidth=0.6, zorder=1)
+    if np.any(mask) and float(np.min(prof[mask])) <= 0.0 <= float(np.max(prof[mask])):
+        ax.axhline(0, color=style.COLORS["spine"], linewidth=0.6, zorder=1)
 
     xlabel = spec.xlabel or _role_label(c_role, c_name)
     ylabel = spec.ylabel or "%s（沿 %s 平均）" % (fd.caption, avg_name)

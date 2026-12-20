@@ -23,19 +23,17 @@
 from __future__ import annotations
 
 import os
-import traceback
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel,
                                QMainWindow, QMessageBox, QProgressBar,
-                               QPushButton, QScrollArea, QSizePolicy,
                                QSplitter, QStatusBar, QToolBar, QVBoxLayout,
-                               QWidget, QButtonGroup)
+                               QWidget)
 
 from ..config import Session, load_prefs, save_prefs
-from ..core.plot.base import PlotSpec, render
+from ..core.plot.base import PlotSpec
 from ..core.reader import NcSource, NcSourceError
 from ..version import APP_NAME, APP_NAME_CN, version_info, version_string
 from . import dialogs, icons
@@ -208,7 +206,6 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         self._act(m, "色标贴合数据", lambda: self._quick_scale("fit"))
         self._act(m, "色标居中于零", lambda: self._quick_scale("zero"))
-        self._act(m, "切换黑白背景", self._toggle_background)
         self.menu_plot = m
 
         m = mb.addMenu("分析(&A)")
@@ -269,7 +266,6 @@ class MainWindow(QMainWindow):
         lbl = QLabel("  模式 ")
         lbl.setStyleSheet("color:%s;font-size:12px;" % UI["text_muted"])
         tb.addWidget(lbl)
-        self.mode_group = QButtonGroup(self)
         self.mode_buttons: Dict[str, QAction] = {}
         icon_for = {"pick": "info", "zoom": "zoomin", "pan": "map", "region": "mask"}
         for key, text in MODES:
@@ -609,17 +605,6 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 时序分析（多文件）
     # ------------------------------------------------------------------
-    def _wire_run_series(self) -> None:
-        """把时序面板的「计算并出图」接到主窗口。"""
-        try:
-            from .panels import TimeSeriesPanel
-            from PySide6.QtWidgets import QApplication as _QA
-            for w in self.findChildren(TimeSeriesPanel) or []:
-                w.runSeries.connect(self._on_run_series)
-                self._series_panel = w
-        except Exception:                               # noqa: BLE001
-            self._series_panel = None
-
     def _on_run_series(self, paths: list, changes: dict) -> None:
         """时序面板请求：用这批文件、按这些参数渲染。"""
         # 先把挂起的防抖重绘停掉，否则它随后会用地图 kind 覆盖掉时序结果
@@ -703,6 +688,8 @@ class MainWindow(QMainWindow):
         # 这次渲染是不是为了「导出全分辨率图」？
         if self._export_pending is not None:
             job, self._export_pending = self._export_pending, None
+            if isinstance(job, tuple) and len(job) >= 1:
+                job = job[0]
             self._save_export(result, job)
             return
 
@@ -781,7 +768,6 @@ class MainWindow(QMainWindow):
         elif key == "vector":
             vi = self._source.variables.get(spec.variable) if self._source else None
             if vi is not None and vi.vector_partner:
-                from ..detect import VarKind
                 spec.kind = "vector"
                 spec.vector_variable = vi.vector_partner
             else:
@@ -812,21 +798,19 @@ class MainWindow(QMainWindow):
             break
         self.request_render()
 
-    def _toggle_background(self) -> None:
-        from . import theme as _t
-        # 白底为主，这里只做提示（黑底需要改 style.COLORS）
-        self.hint_label.setText("已保持白色背景（简约风格）")
-
     # ==================================================================
     # 导出 / 配置
     # ==================================================================
     def export_image(self) -> None:
-        if self._source is None or not self.plot_view.has_plot:
+        spec = self._collect_spec()
+        is_series = spec.kind in ("series", "spectrum") and bool(self._series_paths)
+        if (not is_series and self._source is None) or not self.plot_view.has_plot:
             self._info("还没有图", "请先打开数据集并出图。")
             return
-        stem = os.path.splitext(os.path.basename(self._source.path))[0]
+        ref_path = self._series_paths[0] if is_series else self._source.path
+        stem = os.path.splitext(os.path.basename(ref_path))[0]
         default = os.path.join(self._prefs.get("last_dir", ""),
-                               "%s_%s.png" % (stem, self._spec.variable))
+                               "%s_%s.png" % (stem, spec.variable or spec.kind))
         dlg = dialogs.ExportImageDialog(self, default)
         if dlg.exec() != dlg.Accepted:
             return
@@ -836,11 +820,12 @@ class MainWindow(QMainWindow):
         # 屏幕渲染是按画布像素降采样过的（不这么做交互就会卡死十几秒），
         # 直接存下来等于丢细节。这里用全分辨率（screen_cells=0）重新渲染一遍
         # 再保存 —— 「屏幕快、导出真」。
-        spec = self._collect_spec().clone(screen_cells=0, dpi=int(v["dpi"]))
-        self._export_pending = (v, spec)
+        export_spec = spec.clone(screen_cells=0, dpi=int(v["dpi"]))
+        self._export_pending = v
         self._render_seq += 1
         self.hint_label.setText("正在按全分辨率渲染，请稍候…")
-        self.renderer.submit(self._render_seq, self._source.path, spec)
+        target = list(self._series_paths) if is_series else self._source.path
+        self.renderer.submit(self._render_seq, target, export_spec)
 
     def _save_export(self, result, job: dict) -> None:
         try:
@@ -884,7 +869,9 @@ class MainWindow(QMainWindow):
                 spec = self._collect_spec()
                 fd = self._source.read_field(spec.variable, spec.select)
                 from ..core.grid import subset_bbox
+                from ..core.plot.map_plot import _apply_data_masks
                 fd = subset_bbox(fd, spec.bbox)
+                fd = _apply_data_masks(fd, spec, self._source)
                 if v["what"] == "grid_npz":
                     path = ex.export_grid_npz(fd, v["path"])
                 else:
@@ -1063,7 +1050,6 @@ class MainWindow(QMainWindow):
             return
 
         # 用距平作为新的绘图数据（直接画在画布上，不改 spec 的变量）
-        from ..core.plot.base import render as _render
         self._render_custom(anom, spec, title="%s 距平（相对 %s 维平均）"
                             % (anom.label, dim))
 
@@ -1141,8 +1127,7 @@ class MainWindow(QMainWindow):
 
     def _render_custom(self, fd, spec, title: str = "") -> None:
         """直接用一份算好的 FieldData 画图（绕过变量读取）。"""
-        from ..core.plot.base import (make_cmap_norm, make_figure,
-                                      attach_colorbar, get_palette_array)
+        from ..core.plot.base import (make_cmap_norm, attach_colorbar, get_palette_array)
         from .. import style
         import numpy as np
 

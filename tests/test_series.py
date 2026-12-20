@@ -43,7 +43,6 @@ class TestFilenameDate:
 # ----------------------------------------------------------------------
 def _mk_series(n=36, slope=0.8, amp=3.0, peak=8, seed=1, base=20.0):
     rng = np.random.default_rng(seed)
-    t0 = np.datetime64("2018-01-15", "s")
     months = [(2018 + k // 12, k % 12 + 1) for k in range(n)]
     time = np.array([np.datetime64("%04d-%02d-15" % m, "s") for m in months],
                     dtype="datetime64[s]")

@@ -130,7 +130,7 @@ def _roll_changelog(new: str) -> bool:
     out = text[:start] + new_block + tail
     # 同步底部链接
     out = re.sub(r"^\[Unreleased\]: .*$",
-                 "[Unreleased]: https://example.invalid/ncsight/compare/v%s...HEAD" % new,
+                 "[Unreleased]: https://github.com/mozhaolong/NCSight/compare/v%s...HEAD" % new,
                  out, count=1, flags=re.M)
     with open(CHANGELOG, "w", encoding="utf-8") as fh:
         fh.write(out)

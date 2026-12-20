@@ -4,8 +4,7 @@
 import numpy as np
 import pytest
 
-from ncsight.core.grid import (coarsen_array, coarsen_field, subset_bbox,
-                               MAX_PROJECT_CELLS)
+from ncsight.core.grid import (coarsen_array, coarsen_field, subset_bbox)
 
 
 class TestCoarsen:

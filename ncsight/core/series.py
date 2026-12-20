@@ -51,12 +51,12 @@ STATS = [
 # 文件名日期识别
 # ----------------------------------------------------------------------
 _PATTERNS: List[Tuple[re.Pattern, str]] = [
-    # 20180105 / 2018-01-05 / 2018_01_05
-    (re.compile(r"(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})"), "ymd"),
-    # 年积日：.2018005. 或 _2018005_
-    (re.compile(r"[-_.](20\d{2})(\d{3})[-_.]"), "ydoy"),
-    # 只有年月：2018-01 / 201801
-    (re.compile(r"(20\d{2})[-_.]?(\d{2})(?!\d)"), "ym"),
+    # 19xx/20xx: 20180105 / 2018-01-05 / 1998_07_15
+    (re.compile(r"((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})"), "ymd"),
+    # 年积日：.2018005. 或 _1998005_
+    (re.compile(r"[-_.]((?:19|20)\d{2})(\d{3})[-_.]"), "ydoy"),
+    # 只有年月：2018-01 / 199801
+    (re.compile(r"((?:19|20)\d{2})[-_.]?(\d{2})(?!\d)"), "ym"),
 ]
 
 
@@ -179,12 +179,13 @@ class TimeSeries:
             time_source=self.time_source, meta=dict(self.meta))
 
     def t_years(self) -> np.ndarray:
-        """时间换算成"年"（浮点），用于线性回归。"""
-        t = self.time.astype("datetime64[D]").astype("int64").astype("float64")
-        return t / 365.2425
+        """时间换算成"年"（浮点，保留亚日精度），用于线性回归。"""
+        return self.t_days() / 365.2425
 
     def t_days(self) -> np.ndarray:
-        return self.time.astype("datetime64[D]").astype("int64").astype("float64")
+        """时间换算成"天"（浮点，保留亚日秒级精度）。"""
+        t = self.time.astype("datetime64[s]").astype("int64").astype("float64")
+        return t / 86400.0
 
     def stats(self) -> Dict[str, float]:
         v = self.values[self.valid]
@@ -279,7 +280,6 @@ class SeriesBuilder:
 
         times: List[np.datetime64] = []
         values: List[float] = []
-        index_only: List[int] = []
         src_kind = None
         label = units = long_name = ""
         variable = self.variable
@@ -314,31 +314,60 @@ class SeriesBuilder:
                                                   self.max_cells)
                 except Exception:                       # noqa: BLE001
                     window = None
-                fd = src.read_field(variable, self.select, window=window)
-                fd = self._spatial_subset(fd, already_windowed=bool(window))
 
                 # 时间：① 文件内 time 变量  ② 文件名  ③ 序号
                 t_arr = decode_time_axis(src)
-                t = None
-                if t_arr is not None and t_arr.size:
-                    t = np.asarray(t_arr).ravel()[0]
-                    src_kind = src_kind or "variable"
-                elif probe[i] is not None:
-                    t = probe[i]
-                    src_kind = src_kind or "filename"
-                if t is None:
-                    t = np.datetime64("NaT")
-                    src_kind = "index"
+                t_flat = np.asarray(t_arr).ravel() if (t_arr is not None and t_arr.size) else None
 
-                val = self._reduce(fd)
-                if not np.isfinite(val):
+                # 多时间步文件支持：若变量的非绘图维含 time 且未在 select 中固定，逐时间步展开
+                vi = src.variables.get(variable)
+                time_dim = None
+                n_steps = 1
+                if vi is not None and len(vi.dims) >= 3:
+                    extra_dims = vi.dims[:-2]
+                    for d in extra_dims:
+                        ai = src.axes.get(d)
+                        if (ai and ai.role is AxisRole.TIME) or d.lower() in ("time", "t", "times", "date"):
+                            if d not in self.select:
+                                time_dim = d
+                                n_steps = int(vi.shape[list(vi.dims).index(d)])
+                            break
+
+                file_ok = False
+                for step in range(max(1, n_steps)):
+                    sel = dict(self.select)
+                    if time_dim is not None:
+                        sel[time_dim] = step
+                    fd = src.read_field(variable, sel, window=window)
+                    fd = self._spatial_subset(fd, already_windowed=bool(window))
+
+                    t = None
+                    if t_flat is not None and step < t_flat.size:
+                        t = t_flat[step]
+                        src_kind = src_kind or "variable"
+                    elif t_flat is not None and n_steps == 1:
+                        t = t_flat[0]
+                        src_kind = src_kind or "variable"
+                    elif probe[i] is not None and n_steps == 1:
+                        t = probe[i]
+                        src_kind = src_kind or "filename"
+                    if t is None:
+                        t = np.datetime64("NaT")
+                        src_kind = "index"
+
+                    val = self._reduce(fd)
+                    if not np.isfinite(val):
+                        continue
+                    times.append(t)
+                    values.append(float(val))
+                    label = label or fd.long_name or variable
+                    units = units or fd.units
+                    long_name = long_name or fd.long_name
+                    file_ok = True
+
+                if not file_ok:
                     bad_files.append((os.path.basename(path), "该时次无有效数据"))
                     continue
-                times.append(t)
-                values.append(float(val))
-                label = label or fd.long_name or variable
-                units = units or fd.units
-                long_name = long_name or fd.long_name
                 ok_files += 1
             except Exception as exc:                    # noqa: BLE001
                 bad_files.append((os.path.basename(path), str(exc)))
@@ -393,8 +422,12 @@ class SeriesBuilder:
 
         if self.point is not None and fd.x is not None and fd.y is not None:
             lon, lat = float(self.point[0]), float(self.point[1])
-            xi = int(np.argmin(np.abs(np.asarray(fd.x, dtype="float64") - lon)))
-            yi = int(np.argmin(np.abs(np.asarray(fd.y, dtype="float64") - lat)))
+            if fd.x_role is AxisRole.LAT and fd.y_role is AxisRole.LON:
+                xi = int(np.argmin(np.abs(np.asarray(fd.x, dtype="float64") - lat)))
+                yi = int(np.argmin(np.abs(np.asarray(fd.y, dtype="float64") - lon)))
+            else:
+                xi = int(np.argmin(np.abs(np.asarray(fd.x, dtype="float64") - lon)))
+                yi = int(np.argmin(np.abs(np.asarray(fd.y, dtype="float64") - lat)))
             vals = fd.values[yi:yi + 1, xi:xi + 1]
             from .reader import FieldData
             return FieldData(

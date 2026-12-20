@@ -28,10 +28,9 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
-from .version import (APP_NAME, APP_NAME_CN, version_info, version_string,
-                      MILESTONE)
+from .version import (APP_NAME, APP_NAME_CN, version_info)
 from .core.reader import NcSource, NcSourceError
 from .core.plot.base import PlotSpec, render, PLOT_KINDS, PROJECTIONS
 

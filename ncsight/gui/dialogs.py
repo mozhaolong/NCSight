@@ -11,25 +11,23 @@ from __future__ import annotations
 import os
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                               QFileDialog, QFormLayout, QHBoxLayout,
                                QLabel, QLineEdit, QPlainTextEdit, QPushButton,
-                               QSpinBox, QDoubleSpinBox, QVBoxLayout, QWidget)
+                               QSpinBox, QVBoxLayout, QWidget)
 
 from ..core import export as ex
 from ..version import (APP_NAME, APP_NAME_CN, APP_SLOGAN, version_info)
 from .theme import UI
 
 
-def _dlg(parent, title: str, width: int = 460) -> Tuple[QDialog, QVBoxLayout]:
-    d = QDialog(parent)
+def _setup_dialog(d: QDialog, title: str, width: int = 460) -> QVBoxLayout:
     d.setWindowTitle(title)
     d.setMinimumWidth(width)
     lay = QVBoxLayout(d)
     lay.setContentsMargins(16, 16, 16, 14)
     lay.setSpacing(12)
-    return d, lay
+    return lay
 
 
 def _buttons(d: QDialog, ok_text: str = "确定") -> QDialogButtonBox:
@@ -43,9 +41,10 @@ def _buttons(d: QDialog, ok_text: str = "确定") -> QDialogButtonBox:
 
 # --------------------------------------------------------------------------
 class AboutDialog(QDialog):
-    def __init__(self, parent=None, runtime: Optional[Dict[str, str]] = None):
-        d, lay = _dlg(self, "关于 %s" % APP_NAME, 500)
-        d.setParent(parent)
+    def __init__(self, parent=None, runtime: Optional[Dict[str, str]] = None,
+                 auto_exec: bool = True):
+        super().__init__(parent)
+        lay = _setup_dialog(self, "关于 %s" % APP_NAME, 500)
         vi = version_info()
 
         title = QLabel("%s · %s" % (APP_NAME, APP_NAME_CN))
@@ -62,7 +61,7 @@ class AboutDialog(QDialog):
             "里程碑    : %s" % vi["milestone"],
             "发布日期  : %s" % vi["release_date"],
             "",
-            "设计蓝本  : NASA Panoply 5.7.1（拆解报告见工作区根目录）",
+            "设计蓝本  : NASA Panoply 5.7.1",
             "定位      : 面向海洋遥感的 netCDF 可视化工作台",
             "",
             "── 运行环境 ──",
@@ -78,9 +77,10 @@ class AboutDialog(QDialog):
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok)
         bb.button(QDialogButtonBox.Ok).setText("关闭")
-        bb.accepted.connect(d.accept)
+        bb.accepted.connect(self.accept)
         lay.addWidget(bb)
-        d.exec()
+        if auto_exec:
+            self.exec()
 
 
 # --------------------------------------------------------------------------
@@ -88,9 +88,8 @@ class ExportImageDialog(QDialog):
     """导出图像：格式 / DPI / 路径。"""
 
     def __init__(self, parent=None, default_path: str = "ncsight.png"):
-        d, lay = _dlg(self, "导出图像")
-        d.setParent(parent)
-        self._d = d
+        super().__init__(parent)
+        lay = _setup_dialog(self, "导出图像")
 
         form = QFormLayout()
         form.setSpacing(9)
@@ -124,12 +123,12 @@ class ExportImageDialog(QDialog):
 
         lay.addLayout(form)
         lay.addWidget(_muted(lay))
-        lay.addWidget(_buttons(d, "导出"))
+        lay.addWidget(_buttons(self, "导出"))
 
     def _browse(self) -> None:
         fmt = self.fmt_combo.currentData()
         path, _ = QFileDialog.getSaveFileName(
-            self._d, "保存图像", self.path_edit.text(),
+            self, "保存图像", self.path_edit.text(),
             "%s (*.%s);;所有文件 (*)" % (fmt.upper(), fmt))
         if path:
             self.path_edit.setText(path)
@@ -160,9 +159,8 @@ class ExportDataDialog(QDialog):
     """导出数据：CSV / NPZ / 文本。"""
 
     def __init__(self, parent=None, default_dir: str = ""):
-        d, lay = _dlg(self, "导出数据")
-        d.setParent(parent)
-        self._d = d
+        super().__init__(parent)
+        lay = _setup_dialog(self, "导出数据")
         form = QFormLayout()
         form.setSpacing(9)
 
@@ -185,11 +183,11 @@ class ExportDataDialog(QDialog):
 
         lay.addLayout(form)
         lay.addWidget(_muted(lay))
-        lay.addWidget(_buttons(d, "导出"))
+        lay.addWidget(_buttons(self, "导出"))
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self._d, "保存数据", self.path_edit.text(),
+            self, "保存数据", self.path_edit.text(),
             "CSV (*.csv);;NPZ (*.npz);;文本 (*.txt);;所有文件 (*)")
         if path:
             self.path_edit.setText(path)
@@ -205,9 +203,8 @@ class AnimationDialog(QDialog):
 
     def __init__(self, parent=None, dims: Optional[List[Tuple[str, int]]] = None,
                  default_dir: str = "animation.mp4", has_ffmpeg: bool = True):
-        d, lay = _dlg(self, "导出动画")
-        d.setParent(parent)
-        self._d = d
+        super().__init__(parent)
+        lay = _setup_dialog(self, "导出动画")
         form = QFormLayout()
         form.setSpacing(9)
 
@@ -216,18 +213,22 @@ class AnimationDialog(QDialog):
             self.dim_combo.addItem("%s（共 %d 帧）" % (name, size), (name, size))
         form.addRow("遍历维度", self.dim_combo)
 
-        self.start_spin = QSpinBox(); self.start_spin.setRange(0, 100000)
-        self.stop_spin = QSpinBox(); self.stop_spin.setRange(0, 100000)
+        self.start_spin = QSpinBox()
+        self.start_spin.setRange(0, 100000)
+        self.stop_spin = QSpinBox()
+        self.stop_spin.setRange(0, 100000)
         self.stop_spin.setValue(0)
         self.stop_spin.setSpecialValueText("到末尾")
         form.addRow("起始帧", self.start_spin)
         form.addRow("结束帧", self.stop_spin)
 
-        self.step_spin = QSpinBox(); self.step_spin.setRange(1, 1000)
+        self.step_spin = QSpinBox()
+        self.step_spin.setRange(1, 1000)
         self.step_spin.setValue(1)
         form.addRow("步长", self.step_spin)
 
-        self.fps_spin = QSpinBox(); self.fps_spin.setRange(1, 60)
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(1, 60)
         self.fps_spin.setValue(8)
         form.addRow("帧率 fps", self.fps_spin)
 
@@ -249,11 +250,11 @@ class AnimationDialog(QDialog):
         lb.setWordWrap(True)
         lb.setStyleSheet("color:%s;font-size:11.5px;" % UI["text_muted"])
         lay.addWidget(lb)
-        lay.addWidget(_buttons(d, "开始导出"))
+        lay.addWidget(_buttons(self, "开始导出"))
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self._d, "保存动画", self.path_edit.text(),
+            self, "保存动画", self.path_edit.text(),
             "MP4 (*.mp4);;GIF (*.gif);;所有文件 (*)")
         if path:
             self.path_edit.setText(path)
@@ -275,9 +276,8 @@ class BatchDialog(QDialog):
     """批量出图：输入目录 / 输出目录 / 命名模板。"""
 
     def __init__(self, parent=None, default_in: str = "", default_out: str = "figures"):
-        d, lay = _dlg(self, "批量出图", 520)
-        d.setParent(parent)
-        self._d = d
+        super().__init__(parent)
+        lay = _setup_dialog(self, "批量出图", 520)
         form = QFormLayout()
         form.setSpacing(9)
 
@@ -295,7 +295,8 @@ class BatchDialog(QDialog):
             self.fmt_combo.addItem(k.upper(), k)
         form.addRow("格式", self.fmt_combo)
 
-        self.dpi_spin = QSpinBox(); self.dpi_spin.setRange(50, 1200)
+        self.dpi_spin = QSpinBox()
+        self.dpi_spin.setRange(50, 1200)
         self.dpi_spin.setValue(300)
         form.addRow("DPI", self.dpi_spin)
 
@@ -313,7 +314,7 @@ class BatchDialog(QDialog):
         lb.setWordWrap(True)
         lb.setStyleSheet("color:%s;font-size:11.5px;" % UI["text_muted"])
         lay.addWidget(lb)
-        lay.addWidget(_buttons(d, "开始批量"))
+        lay.addWidget(_buttons(self, "开始批量"))
 
     def _row(self, edit: QLineEdit, cb) -> QWidget:
         w = QWidget()
@@ -328,12 +329,12 @@ class BatchDialog(QDialog):
         return w
 
     def _pick_in(self) -> None:
-        p = QFileDialog.getExistingDirectory(self._d, "选择数据目录", self.in_edit.text())
+        p = QFileDialog.getExistingDirectory(self, "选择数据目录", self.in_edit.text())
         if p:
             self.in_edit.setText(p)
 
     def _pick_out(self) -> None:
-        p = QFileDialog.getExistingDirectory(self._d, "选择输出目录", self.out_edit.text())
+        p = QFileDialog.getExistingDirectory(self, "选择输出目录", self.out_edit.text())
         if p:
             self.out_edit.setText(p)
 
@@ -353,11 +354,11 @@ class BatchDialog(QDialog):
 class ProgressDialog(QDialog):
     """带进度与取消的模态对话框（批量/动画共用）。"""
 
-    def __init__(self, parent=None, title: str = "处理中", cancellable: bool = True):
-        d, lay = _dlg(self, title, 420)
-        d.setParent(parent)
-        d.setModal(True)
-        self._d = d
+    def __init__(self, parent=None, title: str = "处理中", cancellable: bool = True,
+                 auto_show: bool = True):
+        super().__init__(parent)
+        lay = _setup_dialog(self, title, 420)
+        self.setModal(True)
         self._cancelled = False
 
         self.label = QLabel("准备中…")
@@ -378,6 +379,8 @@ class ProgressDialog(QDialog):
             b.clicked.connect(self._cancel)
             h.addWidget(b)
         lay.addWidget(row)
+        if auto_show:
+            self.show()
 
     def _cancel(self) -> None:
         self._cancelled = True
@@ -394,4 +397,4 @@ class ProgressDialog(QDialog):
         QApplication.processEvents()
 
     def finish(self) -> None:
-        self._d.accept()
+        self.accept()

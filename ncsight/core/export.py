@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import csv
 import os
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Optional
 
 import numpy as np
 
@@ -163,13 +163,14 @@ def export_series_csv(x: np.ndarray, y: np.ndarray, path: str,
 
 
 def export_labeled_text(source: NcSource, name: str, path: str,
-                        max_rows: int = 2000) -> str:
+                        max_rows: int = 2000,
+                        select: Optional[Dict[str, int]] = None) -> str:
     """
     导出为带表头的纯文本（对应 Panoply 的 Export As Labeled Text）。
     大数据集会被截断，避免生成几百 MB 的文本。
     """
     path = _with_ext(path, ".txt")
-    fd = source.read_field(name)
+    fd = source.read_field(name, select)
     vi = source.variables[name]
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:

@@ -14,7 +14,7 @@
 import numpy as np
 import pytest
 
-from ncsight.core import NcSource, PlotSpec, render
+from ncsight.core import PlotSpec, render
 from ncsight.core.grid import subset_bbox
 from ncsight.core.overlay import (clip_segments, simplify_polyline,
                                   view_tolerance)

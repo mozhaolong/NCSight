@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit,
 
 from ...core.detect import VarKind
 from ..theme import UI
-from .base import label, scrollable
+from .base import label
 
 # 分组标题（按 VarKind 归类），顺序即显示顺序
 GROUP_ORDER = [
@@ -250,7 +250,6 @@ class SourcePanel(QWidget):
         self.title_label.setText(os.path.basename(source.path))
         self.title_label.setToolTip(source.path)
         t = source.title
-        geo = "地理" if source.axis_by_role is not None else ""
         self.meta_label.setText(
             "%s\n%s · %d 个变量（可制图 %d）"
             % (t if t and t != os.path.basename(source.path) else "",

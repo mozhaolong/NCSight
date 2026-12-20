@@ -16,14 +16,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import numpy as np
 
 from ncsight import style
 from ..detect import AxisRole
 from ..grid import coarsen_field, subset_bbox
-from ..overlay import (add_overlays, add_overlays_plain,
+from ..overlay import (add_land_ocean_polys, add_overlays_plain,
                        add_overlays_projected, cartopy_available)
 from .base import (PlotSpec, RenderResult, apply_labels, attach_colorbar,
                    get_palette_array, make_cmap_norm, make_figure,
@@ -56,7 +56,9 @@ def _cartopy_projection(name: str, lon0: float, lat0: float, extent=None):
                                                 pole_latitude=lat0 or 39.25),
         "TransverseMercator": lambda: ccrs.TransverseMercator(central_longitude=lon0,
                                                               central_latitude=lat0),
-        "UTM": lambda: ccrs.UTM(zone=int(abs(lon0) // 6) + 1 or 33),
+        "UTM": lambda: ccrs.UTM(
+            zone=int((lon0 + 180.0) // 6.0) % 60 + 1,
+            southern_hemisphere=bool(lat0 < 0.0)),
     }
     factory = table.get(name)
     return factory() if factory else ccrs.PlateCarree()
@@ -76,7 +78,8 @@ def _apply_data_masks(fd, spec: PlotSpec, source=None):
     from .. import mask as _mask
     if spec.quality_var and source is not None:
         try:
-            fd = _mask.quality_mask(fd, spec.quality_var, spec.quality_accept)
+            fd = _mask.quality_mask(fd, spec.quality_var, spec.quality_accept,
+                                    source=source, bbox=spec.bbox)
         except Exception:                               # noqa: BLE001
             pass
     if spec.mask_land:
@@ -185,6 +188,7 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax):
         except Exception:                               # noqa: BLE001
             pass
 
+    add_land_ocean_polys(ax, spec.overlays, src_crs=None, bbox=spec.bbox, zorder=1)
     add_overlays_plain(ax, spec.overlays, bbox=spec.bbox)
 
     if spec.show_grid and geo:
@@ -215,7 +219,6 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax):
 # --------------------------------------------------------------------------
 def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection, fig):
     import cartopy.crs as ccrs
-    import cartopy.feature as cfeature
 
     fd = coarsen_field(fd, max_cells=spec.max_cells)
     if fig is None:
@@ -234,12 +237,37 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection, fig)
     ax = fig.add_subplot(111, projection=crs)
 
     src_crs = ccrs.PlateCarree()
-    mesh = ax.pcolormesh(fd.x, fd.y, np.ma.masked_invalid(fd.values),
-                         transform=src_crs, cmap=cmap, norm=norm,
-                         shading="auto", rasterized=True, zorder=3)
+    x_plot, y_plot, v_plot = fd.x, fd.y, np.ma.masked_invalid(fd.values)
+    # 避免网格边界恰好落在 ±180° 时触发 cartopy/shapely GeometryCollection 异常
+    try:
+        mesh = ax.pcolormesh(x_plot, y_plot, v_plot,
+                             transform=src_crs, cmap=cmap, norm=norm,
+                             shading="auto", rasterized=True, zorder=3)
+    except TypeError:
+        if np.ndim(x_plot) == 1 and x_plot.size >= 2:
+            x_safe = np.clip(np.asarray(x_plot, dtype="float64"), -179.99, 179.99)
+        else:
+            x_safe = x_plot
+        mesh = ax.pcolormesh(x_safe, y_plot, v_plot,
+                             transform=src_crs, cmap=cmap, norm=norm,
+                             shading="auto", rasterized=True, zorder=3)
 
-    if extent and projection in ("TransverseMercator", "UTM", "RotatedPole",
-                                 "LambertConformal", "AlbersEqualArea"):
+    if spec.show_contours:
+        try:
+            levels = np.linspace(vmin, vmax, max(3, spec.contour_levels))
+            cs = ax.contour(x_plot, y_plot, v_plot,
+                            levels=levels, colors="#5b6472",
+                            linewidths=0.5, alpha=0.75,
+                            transform=src_crs, zorder=5)
+            if spec.contour_labels:
+                ax.clabel(cs, inline=True, fontsize=max(6.0, spec.fontsize - 2.5),
+                          fmt="%.4g")
+        except Exception:                               # noqa: BLE001
+            pass
+
+    if extent and (spec.bbox or projection in ("TransverseMercator", "UTM",
+                                                "RotatedPole", "LambertConformal",
+                                                "AlbersEqualArea", "Mercator")):
         try:
             ax.set_extent(extent, crs=src_crs)
         except Exception:                               # noqa: BLE001
@@ -251,21 +279,10 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection, fig)
         except Exception:                               # noqa: BLE001
             pass
 
-    if spec.overlays.land or spec.overlays.ocean:
-        try:
-            if spec.overlays.ocean:
-                ax.add_feature(cfeature.OCEAN.with_scale(spec.overlays.resolution),
-                               facecolor=style.COLORS["ocean"], edgecolor="none", zorder=1)
-            if spec.overlays.land:
-                ax.add_feature(cfeature.LAND.with_scale(spec.overlays.resolution),
-                               facecolor=style.COLORS["land"], edgecolor="none", zorder=1)
-        except Exception:                               # noqa: BLE001
-            pass
-
-    # 用预读好的折线集合叠加底图，而不是 ax.coastlines()/add_feature ——
-    # 后者的 FeatureArtist 会在每次绘制时重新投影几何体，占掉近一秒主线程卡顿。
-    # 整体兜底：底图出问题最多是没有海岸线，绝不能让整个出图失败。
+    # 用 pyshp 折线/多边形集合绘制陆地/海洋与底图，避免在渲染线程创建 pyproj CRS
     try:
+        add_land_ocean_polys(ax, spec.overlays, src_crs=src_crs,
+                             bbox=spec.bbox, zorder=1)
         add_overlays_projected(ax, spec.overlays, src_crs, bbox=spec.bbox)
     except Exception as exc:                            # noqa: BLE001
         import sys as _sys
@@ -289,9 +306,16 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection, fig)
 
     ax.set_title(spec.title or fd.caption, loc="left")
     if spec.subtitle:
-        ax.text(0.5, 1.01, spec.subtitle, transform=ax.transAxes,
-                ha="center", va="bottom", fontsize=max(6.5, spec.fontsize - 1.5),
+        ax.text(0.0, 1.02, spec.subtitle, transform=ax.transAxes,
+                ha="left", va="bottom", fontsize=max(6.5, spec.fontsize - 1.5),
                 color=style.COLORS["fg_muted"])
+
+    if spec.show_stats:
+        ax.text(0.012, 0.985, stats_annotation(fd), transform=ax.transAxes,
+                ha="left", va="top", fontsize=max(6.0, spec.fontsize - 2),
+                color=style.COLORS["fg"], linespacing=1.35,
+                bbox=dict(boxstyle="round,pad=0.35", fc="white", ec=style.COLORS["spine"],
+                          lw=0.5, alpha=0.88), zorder=20)
 
     # ★ 必须显式持有数据网格的引用 ★
     # 之前这里写的是 `mappable = ax.collections[-1]`，靠「最后一个 collection 就是
@@ -316,11 +340,13 @@ def overlay_vectors(ax, source, spec: PlotSpec, u_fd, v_fd,
     u = u * scale
     v = v * scale
 
-    X, Y = np.meshgrid(u_fd.x, u_fd.y)
-    X, Y = X[::step, ::step], Y[::step, ::step]
-    # 曲线网格时坐标本身就是二维的，不能再抽样网格
-    if u_fd.x.ndim == 2:
-        X, Y = u_fd.x[::step, ::step], u_fd.y[::step, ::step]
+    # 曲线网格时坐标本身就是二维的，不能对 2D 数组再做 meshgrid（会内存爆炸）
+    if np.ndim(u_fd.x) == 2 and np.ndim(u_fd.y) == 2:
+        X = np.asarray(u_fd.x)[::step, ::step]
+        Y = np.asarray(u_fd.y)[::step, ::step]
+    else:
+        X, Y = np.meshgrid(np.asarray(u_fd.x), np.asarray(u_fd.y))
+        X, Y = X[::step, ::step], Y[::step, ::step]
 
     kw = dict(color=spec.vector_color, linewidth=spec.vector_width,
               zorder=8, pivot="tail")

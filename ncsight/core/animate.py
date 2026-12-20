@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import tempfile
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
@@ -56,7 +55,6 @@ def animate(spec: PlotSpec, source: NcSource, dim: str = "time",
     progress    回调 (已完成帧数, 总帧数)
     on_cancel   返回 True 则中止（GUI 的取消按钮用）
     """
-    import matplotlib.animation as manim
     import matplotlib.pyplot as plt
 
     vi = source.variables.get(spec.variable)
@@ -86,7 +84,6 @@ def animate(spec: PlotSpec, source: NcSource, dim: str = "time",
 
     first = True
     fig = None
-    ax = None
     rendered: List = []
 
     for i, idx in enumerate(frames):
@@ -96,17 +93,20 @@ def animate(spec: PlotSpec, source: NcSource, dim: str = "time",
         sel[dim] = int(idx)
         frame_spec = spec.clone(select=sel, outfile=None)
         if frame_spec.title is None:
-            base = spec.title or ""
-            frame_spec.title = "%s  %s=%s" % (base, dim, _fmt(coord[idx]))
+            frame_spec.title = "%s=%s" % (dim, _fmt(coord[idx]))
+        else:
+            frame_spec.title = "%s  %s=%s" % (spec.title, dim, _fmt(coord[idx]))
 
         if first:
             res = render(frame_spec, source, fig=None, ax=None)
-            fig, ax = res.fig, res.ax
+            fig = res.fig
+            _ensure_agg(fig)
             first = False
         else:
-            # 复用同一对 fig/ax：清空后重画，避免创建上千个 Figure 导致内存爆掉
-            ax.clear()
-            render(frame_spec, source, fig=fig, ax=ax)
+            # 复用同一 Figure：清空整张图（连带上一帧的色标 axes 一起清掉），避免色标叠堆
+            fig.clear()
+            res = render(frame_spec, source, fig=fig, ax=None)
+            _ensure_agg(fig)
 
         fig.canvas.draw()
         rendered.append(_grab(fig))
@@ -128,8 +128,16 @@ def animate(spec: PlotSpec, source: NcSource, dim: str = "time",
     return out_path
 
 
+def _ensure_agg(fig) -> None:
+    """确保 Figure 挂载了带 buffer_rgba 的画布（离屏/CLI 环境默认只有 FigureCanvasBase）。"""
+    if not hasattr(fig.canvas, "buffer_rgba"):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        FigureCanvasAgg(fig)
+
+
 def _grab(fig) -> np.ndarray:
     """把当前 Figure 抓成 RGB 数组。"""
+    _ensure_agg(fig)
     buf = np.asarray(fig.canvas.buffer_rgba())
     return buf[:, :, :3].copy()
 
@@ -145,6 +153,14 @@ def _write_mp4(frames: List[np.ndarray], path: str, fps: int) -> None:
     """优先用 ffmpeg 命令行（比 matplotlib 的 writer 更可靠）。"""
     import subprocess
     h, w = frames[0].shape[:2]
+    # yuv420p 要求宽高均为偶数
+    even_h, even_w = h - (h % 2), w - (w % 2)
+    if even_h < 2 or even_w < 2:
+        _write_gif(frames, os.path.splitext(path)[0] + ".gif", fps)
+        return
+    if even_h != h or even_w != w:
+        frames = [f[:even_h, :even_w] for f in frames]
+        h, w = even_h, even_w
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
@@ -153,13 +169,17 @@ def _write_mp4(frames: List[np.ndarray], path: str, fps: int) -> None:
         "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p",
         "-crf", "18", path,
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    for f in frames:
-        proc.stdin.write(f.tobytes())
-    proc.stdin.close()
-    proc.wait()
-    if proc.returncode != 0 or not os.path.exists(path):
-        # ffmpeg 不可用 → 降级为 GIF
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        for f in frames:
+            proc.stdin.write(f.tobytes())
+        proc.stdin.close()
+        proc.wait()
+        ok = proc.returncode == 0 and os.path.exists(path)
+    except (OSError, BrokenPipeError):
+        ok = False
+    if not ok:
+        # ffmpeg 不可用或编码失败 → 降级为 GIF
         _write_gif(frames, os.path.splitext(path)[0] + ".gif", fps)
 
 

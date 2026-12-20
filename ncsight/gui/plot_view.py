@@ -212,31 +212,58 @@ class PlotView(QWidget):
     def _first_axes(self):
         return self.figure.axes[0] if self.figure.axes else None
 
+    def _to_lonlat(self, ax, x: float, y: float):
+        """投影坐标转经纬度；普通 Axes 直接原样返回。"""
+        if ax is not None and hasattr(ax, "projection"):
+            try:
+                import cartopy.crs as ccrs
+                lon, lat = ccrs.PlateCarree().transform_point(
+                    x, y, src_crs=ax.projection)
+                if np.isfinite(lon) and np.isfinite(lat):
+                    return float(lon), float(lat)
+                return None, None
+            except Exception:                           # noqa: BLE001
+                return None, None
+        return float(x), float(y)
+
     def _on_rect(self, eclick, erelease) -> None:
         if eclick.xdata is None or erelease.xdata is None:
             return
-        x0, x1 = sorted([float(eclick.xdata), float(erelease.xdata)])
-        y0, y1 = sorted([float(eclick.ydata), float(erelease.ydata)])
+        ax = self._first_axes()
+        x0, y0 = float(eclick.xdata), float(eclick.ydata)
+        x1, y1 = float(erelease.xdata), float(erelease.ydata)
         if abs(x1 - x0) < 1e-9 or abs(y1 - y0) < 1e-9:
             return
 
         if self._mode == "region":
-            self.regionSelected.emit([x0, x1, y0, y1])
+            lon0, lat0 = self._to_lonlat(ax, x0, y0)
+            lon1, lat1 = self._to_lonlat(ax, x1, y1)
+            if lon0 is None or lon1 is None:
+                return
+            self.regionSelected.emit([
+                min(lon0, lon1), max(lon0, lon1),
+                min(lat0, lat1), max(lat0, lat1),
+            ])
             return
 
-        ax = self._first_axes()
         if ax is None:
             return
         if hasattr(ax, "set_extent"):
             try:
                 import cartopy.crs as ccrs
-                ax.set_extent([x0, x1, y0, y1], crs=ccrs.PlateCarree())
+                lon0, lat0 = self._to_lonlat(ax, x0, y0)
+                lon1, lat1 = self._to_lonlat(ax, x1, y1)
+                if lon0 is None or lon1 is None:
+                    return
+                ax.set_extent([min(lon0, lon1), max(lon0, lon1),
+                               min(lat0, lat1), max(lat0, lat1)],
+                              crs=ccrs.PlateCarree())
                 self.canvas.draw_idle()
                 return
             except Exception:                           # noqa: BLE001
                 pass
-        ax.set_xlim(x0, x1)
-        ax.set_ylim(y0, y1)
+        ax.set_xlim(min(x0, x1), max(x0, x1))
+        ax.set_ylim(min(y0, y1), max(y0, y1))
         self.canvas.draw_idle()
 
     # ------------------------------------------------------------------
@@ -251,20 +278,23 @@ class PlotView(QWidget):
             return
         if event.inaxes is None or event.xdata is None:
             return
-        text = self._sample(event.xdata, event.ydata)
+        text = self._sample(event.xdata, event.ydata, ax=event.inaxes)
         if text:
             self.coordsChanged.emit(text)
 
-    def _sample(self, x, y) -> str:
+    def _sample(self, x, y, ax=None) -> str:
         d = self._data
         if d is None or d.values is None:
             return ""
         try:
             if d.x_role is AxisRole.LON and d.y_role is AxisRole.LAT \
                     and np.ndim(d.x) == 1 and np.ndim(d.y) == 1:
+                lon, lat = self._to_lonlat(ax or self._first_axes(), x, y)
+                if lon is None or lat is None:
+                    return ""
                 xs, ys = np.asarray(d.x), np.asarray(d.y)
-                ix = int(np.argmin(np.abs(xs - x)))
-                iy = int(np.argmin(np.abs(ys - y)))
+                ix = int(np.argmin(np.abs(xs - lon)))
+                iy = int(np.argmin(np.abs(ys - lat)))
                 val = float(d.values[iy, ix])
                 shown = ("%.6g" % val) if np.isfinite(val) else "缺失"
                 return "经度 %.4f°   纬度 %.4f°    %s = %s%s" % (
@@ -290,19 +320,23 @@ class PlotView(QWidget):
         if self._mode != "pan" or event.button != 1:
             return
         ax = self._first_axes()
-        if ax is None or event.xdata is None or event.ydata is None:
+        if ax is None or event.x is None or event.y is None:
             return
-        self._pan_origin = (event.xdata, event.ydata)
+        self._pan_origin = (event.x, event.y)
         self._pan_limits = (ax.get_xlim(), ax.get_ylim())
 
     def _do_pan(self, event) -> None:
         ax = self._first_axes()
-        if ax is None or event.xdata is None:
+        if ax is None or event.x is None or event.y is None:
             return
         ox, oy = self._pan_origin
-        dx, dy = ox - event.xdata, oy - event.ydata
         (x0, x1), (y0, y1) = self._pan_limits
         try:
+            bbox = ax.get_window_extent()
+            if bbox.width <= 0 or bbox.height <= 0:
+                return
+            dx = (ox - event.x) * (x1 - x0) / bbox.width
+            dy = (oy - event.y) * (y1 - y0) / bbox.height
             ax.set_xlim(x0 + dx, x1 + dx)
             ax.set_ylim(y0 + dy, y1 + dy)
             self.canvas.draw_idle()

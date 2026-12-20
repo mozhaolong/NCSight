@@ -12,7 +12,6 @@ from PySide6.QtWidgets import QFileDialog, QVBoxLayout
 
 from ...core.overlay import RESOLUTIONS, cartopy_available
 from ...core.plot.base import PROJECTIONS
-from ..theme import UI
 from .base import (PanelBase, Section, button, check, combo, label, line,
                    spin, two_col)
 

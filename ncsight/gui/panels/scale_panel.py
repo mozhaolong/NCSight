@@ -8,11 +8,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QFileDialog, QWidget
+from PySide6.QtWidgets import QFileDialog
 
 from ...core.colormap import CMAP_CATALOG, CMAP_ALIAS
 from ...core.plot.base import COLORBAR_LOCATIONS
-from ..theme import UI
 from .base import (PanelBase, Section, button, check, combo, label, line,
                    spin, two_col)
 

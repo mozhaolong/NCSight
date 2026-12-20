@@ -20,13 +20,12 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import List
 
 import numpy as np
 
 from ... import style
 from .. import indicators as ind_mod
-from ..colorbar import split_label
 from ..series import SeriesBuilder, TimeSeries
 from .base import PlotSpec, RenderResult
 
@@ -179,7 +178,6 @@ def render(spec: PlotSpec, source, fig=None, ax=None,
 
 # ----------------------------------------------------------------------
 def _draw_series(ax, ts: TimeSeries, overlays, spec: PlotSpec) -> None:
-    c = style.COLORS
     x = ts.time
     y = ts.values
     show_markers = y.size <= 60
@@ -193,7 +191,7 @@ def _draw_series(ax, ts: TimeSeries, overlays, spec: PlotSpec) -> None:
                    linestyle=(0, (5, 4)), zorder=1,
                    label="总平均 %.4g" % float(np.mean(y)))
 
-    palette = [_c("bad", "#b45309"), "#b45309", "#7c3aed", "#be123c"]
+    palette = [_c("bad", "#b45309"), "#0f766e", "#7c3aed", "#be123c"]
     for i, r in enumerate(overlays):
         if r.kind == "bars":
             ax.bar(r.x, r.y, color=palette[i % len(palette)],
@@ -250,14 +248,12 @@ def _bar_width(ts: TimeSeries) -> float:
 
 
 def _draw_line(ax, r, ts: TimeSeries) -> None:
-    c = style.COLORS
     ax.plot(r.x, r.y, color=_c("bad", "#b45309"), linewidth=1.2)
     ax.set_ylabel(r.ylabel or r.title, color=_c("fg", "#111827"))
     _decorate(ax, r)
 
 
 def _draw_bars(ax, r, ts: TimeSeries) -> None:
-    c = style.COLORS
     y = np.asarray(r.y, dtype="float64")
     colors = np.where(y >= 0, "#c2410c", "#0e7490")
     if r.x is not None and np.issubdtype(np.asarray(r.x).dtype, np.datetime64):
@@ -270,7 +266,6 @@ def _draw_bars(ax, r, ts: TimeSeries) -> None:
 
 
 def _draw_spectrum(ax, r) -> None:
-    c = style.COLORS
     x = np.asarray(r.x, dtype="float64")
     y = np.asarray(r.y, dtype="float64")
     m = np.isfinite(x) & np.isfinite(y) & (x > 0)
@@ -285,7 +280,6 @@ def _draw_spectrum(ax, r) -> None:
 
 
 def _decorate(ax, r) -> None:
-    c = style.COLORS
     fs = ax.figure.get_size_inches()[1] and 9.0
     ax.grid(True, color=_c("grid", "#e5e7eb"), linewidth=0.55, alpha=0.9)
     ax.set_axisbelow(True)

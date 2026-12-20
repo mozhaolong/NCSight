@@ -22,6 +22,14 @@ from ..core.plot.base import PlotSpec
 
 PRESET_DIR = os.path.dirname(os.path.abspath(__file__))
 
+
+def user_preset_dir() -> str:
+    """用户自定义预设目录（可写；兼容 PyInstaller 打包与只读安装目录）。"""
+    from .._runtime import user_data_dir
+    d = os.path.join(user_data_dir(), "presets")
+    os.makedirs(d, exist_ok=True)
+    return d
+
 #: 预设名 → 一句话说明（界面下拉框里显示）
 PRESET_DESCRIPTIONS = {
     "海温_全球_论文单栏": "全球海温 · 单栏 8.3cm · 50m 海岸线 · 300dpi",
@@ -34,17 +42,23 @@ PRESET_DESCRIPTIONS = {
 
 
 def list_presets() -> List[Tuple[str, str, str]]:
-    """返回 [(名称, 说明, 文件路径), ...]，按名称排序。"""
-    out: List[Tuple[str, str, str]] = []
-    if not os.path.isdir(PRESET_DIR):
-        return out
-    for fn in sorted(os.listdir(PRESET_DIR)):
-        if not fn.lower().endswith((".yaml", ".yml")):
+    """返回 [(名称, 说明, 文件路径), ...]，合并内置预设与用户预设，按名称排序。"""
+    found: dict[str, Tuple[str, str, str]] = {}
+    dirs = [PRESET_DIR]
+    try:
+        dirs.append(user_preset_dir())
+    except Exception:                                   # noqa: BLE001
+        pass
+    for base in dirs:
+        if not os.path.isdir(base):
             continue
-        name = os.path.splitext(fn)[0]
-        out.append((name, PRESET_DESCRIPTIONS.get(name, ""),
-                    os.path.join(PRESET_DIR, fn)))
-    return out
+        for fn in sorted(os.listdir(base)):
+            if not fn.lower().endswith((".yaml", ".yml")):
+                continue
+            name = os.path.splitext(fn)[0]
+            desc = PRESET_DESCRIPTIONS.get(name, "" if base == PRESET_DIR else "用户预设")
+            found[name] = (name, desc, os.path.join(base, fn))
+    return [found[k] for k in sorted(found)]
 
 
 def preset_names() -> List[str]:
@@ -68,8 +82,8 @@ def load_preset(name: str) -> PlotSpec:
 
 
 def save_preset(name: str, spec: PlotSpec) -> str:
-    """把当前绘图参数存成新预设（供 GUI 的「另存为预设」用）。"""
+    """把当前绘图参数存成新预设到可写的用户预设目录（供 GUI「另存为预设」用）。"""
     import re
     safe = re.sub(r'[<>:"/\\|?*]', "_", name).strip() or "未命名预设"
-    path = os.path.join(PRESET_DIR, safe + ".yaml")
+    path = os.path.join(user_preset_dir(), safe + ".yaml")
     return spec.save(path)

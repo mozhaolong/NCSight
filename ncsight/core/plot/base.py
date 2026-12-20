@@ -21,7 +21,7 @@ import dataclasses
 import json
 import os
 from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -278,13 +278,8 @@ def compute_range(data: FieldData, spec: PlotSpec) -> Tuple[float, float]:
     if vmin is not None and vmax is not None:
         return float(vmin), float(vmax)
 
-    hint = None
-    sr = data.attrs.get("display_min"), data.attrs.get("display_max")
-    if sr[0] is not None and sr[1] is not None:
-        try:
-            hint = (float(sr[0]), float(sr[1]))
-        except (TypeError, ValueError):
-            hint = None
+    from ..detect import detect_suggested_range
+    hint = detect_suggested_range(data.attrs)
     if hint is None:
         v = data.values
         v = v[np.isfinite(v)]
@@ -509,26 +504,26 @@ def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
             if pos == "bottom":
                 cbar.ax.set_title("") if orientation == "vertical" else None
                 cbar.ax.set_xlabel(txt, fontsize=lfs,
-                                   color=style.COLORS["text"], labelpad=3)
+                                   color=style.COLORS["fg"], labelpad=3)
                 if orientation == "vertical":
                     cbar.set_label("")
                     cbar.ax.xaxis.set_label_position("bottom")
                     cbar.ax.xaxis.tick_top()
                     cbar.ax.set_xlabel(txt, fontsize=lfs,
-                                       color=style.COLORS["text"], labelpad=3)
+                                       color=style.COLORS["fg"], labelpad=3)
             elif pos == "top":
                 cbar.ax.set_xlabel("")
-                cbar.ax.set_title(txt, fontsize=lfs,
-                                  color=style.COLORS["text"], pad=4)
+                cbar.ax.set_title(txt, fontsize=lfs, loc="center",
+                                  color=style.COLORS["fg"], pad=4)
             else:
                 rot = 90 if orientation == "horizontal" else 270
                 if cb.label_rotate:
                     cbar.set_label(txt, fontsize=lfs,
                                    rotation=rot if orientation == "horizontal" else 90,
-                                   color=style.COLORS["text"], labelpad=7)
+                                   color=style.COLORS["fg"], labelpad=7)
                 else:
                     cbar.set_label(txt, fontsize=lfs,
-                                   color=style.COLORS["text"], labelpad=6)
+                                   color=style.COLORS["fg"], labelpad=6)
         except Exception:                               # noqa: BLE001
             try:
                 cbar.set_label(txt, fontsize=lfs)
@@ -560,7 +555,6 @@ def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
                     else:
                         cbar.ax.axvline(b, color=bc, linewidth=bw, zorder=5)
             elif n:
-                import matplotlib.colors as mcolors
                 lo = float(getattr(cbar.mappable.norm, "vmin", 0.0))
                 hi = float(getattr(cbar.mappable.norm, "vmax", 1.0))
                 for b in np.linspace(lo, hi, n + 1)[1:-1]:
@@ -578,7 +572,6 @@ def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
             from matplotlib.patches import FancyBboxPatch
             from matplotlib.transforms import ScaledTranslation
             cbar.ax.patch.set_visible(False)
-            bb = cbar.ax.get_position()
             pad = 0.012
             shp = FancyBboxPatch(
                 (-pad, -pad), 1 + 2 * pad, 1 + 2 * pad,
@@ -598,8 +591,6 @@ def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
             cbar.ax.set_facecolor("#ffffff")
         except Exception:                               # noqa: BLE001
             pass
-    return cbar
-
     return cbar
 
 

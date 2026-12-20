@@ -12,8 +12,7 @@ Vector Magnitude），但做得更彻底 —— Panoply 只能做这 4 种，这
 
 from __future__ import annotations
 
-import os
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -104,16 +103,21 @@ class Analyzer:
         沿某个维度做聚合，把该维压成一个值。
         how: mean / min / max / std / sum / median
         """
-        fd = self.src.read_field(name, {**(select or {}), dim: 0})
-        vi = self.src.variables[name]
+        vi = self.src.variables.get(name)
+        if vi is None:
+            raise ValueError("变量不存在：%s" % name)
         if dim not in vi.dims:
             raise ValueError("变量 %s 没有维度 %s" % (name, vi.dims))
 
-        axis = list(vi.dims).index(dim)
-        # 读全维（把该维的 select 去掉）
+        n_plot = min(2, len(vi.dims))
+        plot_dims = set(vi.dims[len(vi.dims) - n_plot:])
+        kept_dims = [d for d in vi.dims if d in plot_dims or d == dim]
+        axis = kept_dims.index(dim)
+
+        # 读全维：显式保留目标聚合维，避免 read_raw() 将前置维度（如 time）默认切到 0
         sel = dict(select or {})
         sel.pop(dim, None)
-        full = self.src.read_raw(name, sel)
+        full = self.src.read_raw(name, sel, keep_dims=(dim,))
 
         fn = {"mean": np.nanmean, "min": np.nanmin, "max": np.nanmax,
               "std": np.nanstd, "sum": np.nansum, "median": np.nanmedian}
@@ -123,12 +127,13 @@ class Analyzer:
             reduced = fn[how](full, axis=axis)
 
         # 目标场（去掉该维后的剩余维度）
-        out_dims = [d for i, d in enumerate(vi.dims) if i != axis]
+        out_dims = [d for d in kept_dims if d != dim]
         if len(out_dims) < 2:
             out_dims = out_dims + out_dims[:1]
         target = out_dims[-2:] if len(out_dims) >= 2 else out_dims
+        label = vi.long_name or name
         return self._as_field(reduced, target, name,
-                              "%s（沿 %s %s）" % (fd.label, dim, how))
+                              "%s（沿 %s %s）" % (label, dim, how))
 
     def _as_field(self, arr: np.ndarray, dims: Sequence[str], src_name: str,
                   long_name: str) -> FieldData:
@@ -221,25 +226,31 @@ class Analyzer:
         返回 (坐标数组, 序列数组)，坐标可能是 time / 序号。
         """
         from .grid import subset_bbox
-        fd = self.src.read_field(name, {d: 0 for d in self.src.variables[name].dims
-                                       if d not in (self.src.variables[name].dims[-2],
-                                                    self.src.variables[name].dims[-1])})
-        fd = subset_bbox(fd, list(bbox))
-
-        vi = self.src.variables[name]
+        vi = self.src.variables.get(name)
+        if vi is None:
+            raise ValueError("变量不存在：%s" % name)
         if dim not in vi.dims:
             raise ValueError("变量 %s 没有维度 %s" % (name, dim))
         axis = list(vi.dims).index(dim)
 
-        # 只读该维的前后范围：逐层读取 + 区域平均
+        # 仅对非最后两维的时间/层维度走磁盘窗口裁剪，避免误裁目标维
+        window = None
+        if len(vi.dims) >= 2 and dim not in vi.dims[-2:]:
+            try:
+                window = self.src.plan_read_window(name, list(bbox))
+            except Exception:                           # noqa: BLE001
+                window = None
+
+        # 逐层读取 + 区域平均
         n = vi.shape[axis]
         series = np.full(n, np.nan)
         other = {d: 0 for d in vi.dims if d != dim}
         for i in range(n):
             sel = dict(other)
             sel[dim] = i
-            layer = self.src.read_field(name, sel)
-            layer = subset_bbox(layer, list(bbox))
+            layer = self.src.read_field(name, sel, window=window)
+            if window is None:
+                layer = subset_bbox(layer, list(bbox))
             v = layer.values
             v = v[np.isfinite(v)]
             if v.size:
@@ -257,8 +268,8 @@ class Analyzer:
     def point_series(self, name: str, lon: float, lat: float,
                      dim: str = "time", window: int = 2) -> Tuple[np.ndarray, np.ndarray]:
         """单点（或小窗口内平均）的时间序列。"""
-        r = abs(lon) + abs(lat) + 1.0
-        bbox = [lon - 0.5, lon + 0.5, lat - 0.5, lat + 0.5]
+        half = max(0.05, float(window) * 0.25) if window else 0.5
+        bbox = [lon - half, lon + half, lat - half, lat + half]
         return self.region_mean_series(name, bbox, dim)
 
 
@@ -266,27 +277,43 @@ class Analyzer:
 # 常用后处理
 # --------------------------------------------------------------------------
 def smooth(fd: FieldData, sigma: float = 1.0) -> FieldData:
-    """高斯平滑（抑制噪声/云污染带来的斑点）。"""
+    """高斯平滑（归一化卷积，避免陆地/云边缘 NaN 造成系统偏差）。"""
     from scipy.ndimage import gaussian_filter
     v = np.asarray(fd.values, dtype="float64")
-    filled = np.where(np.isfinite(v), v, np.nan)
-    nan_mask = ~np.isfinite(filled)
-    if nan_mask.all():
+    valid = np.isfinite(v)
+    if not np.any(valid):
         return fd
-    tmp = np.where(nan_mask, np.nanmean(filled), filled)
-    out = gaussian_filter(tmp, sigma=sigma, mode="nearest")
-    out[nan_mask] = np.nan
+    w = valid.astype("float64")
+    data0 = np.where(valid, v, 0.0)
+    num = gaussian_filter(data0, sigma=sigma, mode="nearest")
+    den = gaussian_filter(w, sigma=sigma, mode="nearest")
+    out = np.full_like(v, np.nan, dtype="float64")
+    ok = valid & (den > 1e-12)
+    out[ok] = num[ok] / den[ok]
     return _wrap(fd, out, fd.name, "%s（平滑 σ=%.1f）" % (fd.label, sigma))
 
 
 def gradient_magnitude(fd: FieldData) -> FieldData:
     """场强梯度（做锋面 / 涡旋边界检测用）。"""
+    from .detect import AxisRole
     v = np.asarray(fd.values, dtype="float64")
     dy = _spacing(fd.y)
     dx = _spacing(fd.x)
-    gy, gx = np.gradient(v, dy, dx)
+    if fd.x_role is AxisRole.LON and fd.y_role is AxisRole.LAT:
+        # 经纬度网格转换为 km（1° 纬度 ≈ 111.32 km；经度按 cos(lat) 缩放）
+        km_per_deg = 111.32
+        lat_1d = np.asarray(fd.y, dtype="float64")
+        cos_lat = np.clip(np.cos(np.deg2rad(lat_1d)), 1e-4, 1.0)
+        dy_km = dy * km_per_deg
+        scale_x = km_per_deg * (cos_lat[:, None] if lat_1d.ndim == 1 else cos_lat)
+        gy = np.gradient(v, dy_km, axis=0)
+        gx = np.gradient(v, dx, axis=1) / scale_x
+        unit = "%s/km" % fd.units if fd.units else "1/km"
+    else:
+        gy, gx = np.gradient(v, dy, dx)
+        unit = "%s/unit" % fd.units if fd.units else ""
     g = np.hypot(gx, gy)
-    return _wrap(fd, g, fd.name + "_grad", "%s 梯度强度" % fd.label, "%s/km" % fd.units)
+    return _wrap(fd, g, fd.name + "_grad", "%s 梯度强度" % fd.label, unit)
 
 
 def _spacing(axis: np.ndarray) -> float:

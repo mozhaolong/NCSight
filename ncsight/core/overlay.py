@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -68,6 +68,15 @@ def cartopy_available() -> bool:
 
 
 def _cache_dir() -> str:
+    """优先使用运行时配置的 cartopy 底图目录（兼容打包版离线底图）。"""
+    try:
+        import cartopy
+        for key in ("pre_existing_data_dir", "data_dir"):
+            val = cartopy.config.get(key)
+            if val and val != "." and os.path.isdir(os.path.join(val, "shapefiles")):
+                return str(val)
+    except Exception:                                   # noqa: BLE001
+        pass
     return os.path.join(os.path.expanduser("~"), ".local", "share", "cartopy")
 
 
@@ -276,8 +285,10 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
     out = []
     for s in segs:
         try:
-            x0 = float(np.min(s[:, 0])); x1 = float(np.max(s[:, 0]))
-            y0 = float(np.min(s[:, 1])); y1 = float(np.max(s[:, 1]))
+            x0 = float(np.min(s[:, 0]))
+            x1 = float(np.max(s[:, 0]))
+            y0 = float(np.min(s[:, 1]))
+            y1 = float(np.max(s[:, 1]))
         except Exception:                               # noqa: BLE001
             continue
         if x1 < lon0 - pad or x0 > lon1 + pad:
@@ -290,6 +301,40 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
         _clip_cache.clear()
     _clip_cache[key] = out
     return out
+
+
+def add_land_ocean_polys(ax, spec: OverlaySpec, src_crs=None,
+                         bbox=None, zorder: int = 1) -> None:
+    """
+    用 pyshp + PolyCollection 填充陆地/海洋（不创建 pyproj CRS，工作线程安全）。
+    """
+    if not (spec.land or spec.ocean):
+        return
+    try:
+        from matplotlib.collections import PolyCollection
+        from ncsight import style
+    except Exception:                                   # noqa: BLE001
+        return
+
+    tol = view_tolerance(bbox)
+    layers = []
+    if spec.ocean:
+        layers.append(("ocean", style.COLORS["ocean"]))
+    if spec.land:
+        layers.append(("land", style.COLORS["land"]))
+
+    for name, color in layers:
+        try:
+            polys = natural_earth_segments(spec.resolution, "physical", name)
+            polys = clip_segments(polys, bbox, tol=tol)
+            if not polys:
+                continue
+            kw = dict(facecolors=color, edgecolors="none", zorder=zorder)
+            if src_crs is not None:
+                kw["transform"] = src_crs
+            ax.add_collection(PolyCollection(polys, **kw))
+        except Exception:                               # noqa: BLE001
+            continue
 
 
 def add_overlays(ax, spec: OverlaySpec, bbox=None) -> None:
@@ -355,13 +400,10 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
 def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
     """
     在普通 matplotlib Axes 上画海岸线。用于等距圆柱投影的快速路径。
-    直接读 Natural Earth shapefile，不走 cartopy 的投影引擎。
+    直接通过 pyshp 读取 Natural Earth / 自定义 shapefile，不触发 pyproj CRS。
     """
-    if not spec.coastline and not spec.borders and not spec.shapefile:
-        return
-    try:
-        from cartopy.io import shapereader
-    except Exception:                                   # noqa: BLE001
+    if not (spec.coastline or spec.borders or spec.lakes
+            or spec.rivers or spec.shapefile):
         return
 
     layers = []
@@ -376,10 +418,11 @@ def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
         layers.append(("physical", "rivers_lake_centerlines",
                        spec.line_width * 0.6, "#6b7280"))
 
+    tol = view_tolerance(bbox)
     for category, name, width, color in layers:
         # 统一走 pyshp 读取（缓存 + 不在工作线程里创建 pyproj CRS）
         segs = natural_earth_segments(spec.resolution, category, name)
-        segs = clip_segments(segs, bbox, tol=view_tolerance(bbox))
+        segs = clip_segments(segs, bbox, tol=tol)
         if not segs:
             continue
         # ★ 用 LineCollection 一次画完，而不是每条折线一个 ax.plot ★
@@ -398,17 +441,9 @@ def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
 
     if spec.shapefile:
         try:
-            reader = shapereader.Reader(spec.shapefile)
-            polys = []
-            for geom in reader.geometries():
-                for part in (geom.geoms if hasattr(geom, "geoms") else [geom]):
-                    try:
-                        xs, ys = part.xy
-                    except Exception:                   # noqa: BLE001
-                        continue
-                    if len(xs) > 1:
-                        polys.append(np.column_stack([np.asarray(xs),
-                                                      np.asarray(ys)]))
+            # 同样走 pyshp（避免在工作线程里创建 pyproj CRS 导致段错误闪退）
+            polys = clip_segments(read_shapefile_parts(spec.shapefile), bbox,
+                                  tol=tol)
             if polys:
                 from matplotlib.collections import LineCollection
                 ax.add_collection(LineCollection(

@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -118,7 +118,6 @@ def subset_bbox(fd: FieldData,
         return fd
     b0, b1, b2, b3 = [float(v) for v in bbox]
 
-    import numpy as np
     from .detect import AxisRole
 
     x_is_lon = fd.x_role is AxisRole.LON
@@ -138,30 +137,41 @@ def subset_bbox(fd: FieldData,
     if lon_axis.ndim != 1 or lat_axis.ndim != 1:
         return fd        # 曲线网格暂不支持按 bbox 裁切
 
-    # 处理跨 180° 经线的情况
+    # 处理跨 180° 经线的情况（lon_hi < lon_lo）
     lon_axis_v = np.asarray(lon_axis, dtype="float64")
+    lon_wrap = None
     if lon_hi < lon_lo:
-        m = (lon_axis_v >= lon_lo) | (lon_axis_v <= lon_hi)
-        li = np.where(m)[0]
-        if li.size == 0:
+        hi_idx = np.where(lon_axis_v >= lon_lo)[0]
+        lo_idx = np.where(lon_axis_v <= lon_hi)[0]
+        if hi_idx.size == 0 and lo_idx.size == 0:
             return fd
-        l_start, l_stop = int(li[0]), int(li[-1]) + 1
+        lon_wrap = np.concatenate([hi_idx, lo_idx])
     else:
         l_start, l_stop, _ = _index_range(lon_axis_v, lon_lo, lon_hi)
 
     a_start, a_stop, _ = _index_range(np.asarray(lat_axis, dtype="float64"),
                                       lat_lo, lat_hi)
-    if l_stop <= l_start or a_stop <= a_start:
+    if (lon_wrap is None and l_stop <= l_start) or a_stop <= a_start:
         return fd
 
-    if x_is_lon:
-        vals = fd.values[a_start:a_stop, l_start:l_stop]
-        x = fd.x[l_start:l_stop]
+    if x_is_lon or not y_is_lon:
+        # 常规 (lat, lon) 或 XY
+        if lon_wrap is not None:
+            vals = fd.values[a_start:a_stop, :][:, lon_wrap]
+            x = fd.x[lon_wrap]
+        else:
+            vals = fd.values[a_start:a_stop, l_start:l_stop]
+            x = fd.x[l_start:l_stop]
         y = fd.y[a_start:a_stop]
     else:
-        vals = fd.values[a_start:a_stop, l_start:l_stop]
-        x = fd.x[l_start:l_stop]
-        y = fd.y[a_start:a_stop]
+        # 转置 (lon, lat)：y 是经度，x 是纬度
+        if lon_wrap is not None:
+            vals = fd.values[lon_wrap, :][:, a_start:a_stop]
+            y = fd.y[lon_wrap]
+        else:
+            vals = fd.values[l_start:l_stop, a_start:a_stop]
+            y = fd.y[l_start:l_stop]
+        x = fd.x[a_start:a_stop]
 
     if vals.size == 0:
         return fd

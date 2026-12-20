@@ -14,7 +14,7 @@ Qt 界面主题：简约白色风格
 
 from __future__ import annotations
 
-from ..style import UI, COLORS
+from ..style import UI
 
 
 #: 界面字体候选（按优先级）。与 matplotlib 的候选表保持一致的思路：

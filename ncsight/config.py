@@ -147,7 +147,8 @@ DEFAULT_PREFS: Dict[str, Any] = {
 
 
 def prefs_path() -> str:
-    base = os.path.join(os.path.expanduser("~"), ".ncsight")
+    from ._runtime import user_data_dir
+    base = user_data_dir()
     os.makedirs(base, exist_ok=True)
     return os.path.join(base, "preferences.yaml")
 

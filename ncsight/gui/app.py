@@ -67,7 +67,7 @@ def run(dataset: Optional[str] = None, argv=None) -> int:
     """启动图形界面。"""
     try:
         from PySide6.QtWidgets import QApplication  # noqa: F401
-    except ImportError as exc:
+    except ImportError:
         print("启动失败：未安装 PySide6。请运行  pip install PySide6", file=sys.stderr)
         print("（也可以完全不装 Qt，直接用命令行：ncsight plot ...）", file=sys.stderr)
         return 2

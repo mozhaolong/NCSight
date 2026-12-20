@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """色表子系统：内嵌调色板去交错、cpt 解析、内置目录。"""
 
-import os
 
 import numpy as np
 import pytest

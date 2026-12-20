@@ -1,6 +1,7 @@
 # NCSight · 海视
 
-[![tests](https://github.com/USERNAME/ncsight/actions/workflows/tests.yml/badge.svg)](../../actions/workflows/tests.yml)
+[![tests](https://github.com/mozhaolong/NCSight/actions/workflows/tests.yml/badge.svg)](https://github.com/mozhaolong/NCSight/actions/workflows/tests.yml)
+[![release](https://img.shields.io/github/v/release/mozhaolong/NCSight)](https://github.com/mozhaolong/NCSight/releases/latest)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 
@@ -17,22 +18,46 @@ NCSight 保留了 Panoply 最核心的那套「数据 → 切片 → 投影 → 
 
 ---
 
-## 下载
+## 最新版本：`v0.7.4`（2026-12-20）
 
-**普通使用（推荐）** —— 到 **[Releases](../../releases)** 下载
-`NCSight-<版本>-win64.zip`，解压后双击 `NCSight.exe`。
-**不需要装 Python，也不需要 conda。**
+本版重点完成了稳定性与科研准确性全面加固（详情见 [CHANGELOG.md](CHANGELOG.md)）：
+- **修复全部 6 个 GUI 对话框基类初始化漏洞**、图像导出报错、动画离屏崩溃与色标叠堆
+- **修复 3D 合成/距平误切时间维**、质量标记掩膜失效、自定义色表 `table_path` 未生效
+- **消除渲染线程 `pyproj.CRS` 潜在闪退**（陆海填充与自定义 shapefile 全切纯 `pyshp`，线程安全关闭句柄）
+- **科学指标与绘图修正**：亚日功率谱小时级精度、去季节后估算有效自由度 `neff`、归一化高斯平滑、多时间步单文件展开、UTM 参数、转置与跨 180° 裁切、投影图拾取/圈选反算、垂直剖面轴单位与反转、用户预设写入可写目录
+- **工程与 CI**：`ruff check` 零报错清零，新增 `tests/test_regressions.py`（27 项回归测试），CI 增加最小核心依赖验证
 
-```
+---
+
+## 下载与安装
+
+**普通用户（推荐）** —— 到 **[Releases](https://github.com/mozhaolong/NCSight/releases)** 下载
+`NCSight-<版本>-win64.zip`，解压后双击 `NCSight.exe`。**不需要装 Python，也不需要 conda。**
+
+```text
 NCSight/
 ├── NCSight.exe          ← 双击它，启动图形界面
 ├── ncsight-cli.exe      ← 命令行版，批量出图 / 批量分析
 └── _internal/           ← 依赖、离线底图、出图预设（不能删、不能单独移动）
 ```
 
-> `_internal` 必须和 exe 待在一起 —— 跟 Panoply 要求 jars 文件夹不能移动是一个道理。
+> `_internal` 必须和 exe 待在一起 —— 跟 Panoply 要求 `jars` 文件夹不能移动是一个道理。
 
-**开发使用** —— 见下方「从源码运行」。
+**开发者 / 从源码运行**：
+
+```bash
+pip install -e ".[all]"
+ncsight gui  data.nc                                # 图形界面
+ncsight plot data.nc -v sst -o sst.png              # 命令行单图
+ncsight timeseries "./data/*.nc" -o trend.png \
+    --indicators trend,mk,sen,seasonal,spectrum     # 多文件时序诊断
+```
+
+完整使用说明与科研指南：
+- [使用说明](docs/使用说明.md)
+- [时序分析使用指南](docs/时序分析使用指南.md)
+- [更新日志](CHANGELOG.md)
+- [第三方组件与许可说明](THIRD_PARTY.md)
 
 ---
 
@@ -45,34 +70,6 @@ NCSight/
 | 出图可复现 | Export CL Script，较绕 | 一个 `PlotSpec` YAML，能进 git |
 | 大网格（4320×8640） | 明显卡顿 | 屏幕按像素降采样，**13.4 秒 → 0.9 秒** |
 | 掩膜 / 距平 / 合成 | 需外部工具 | 内置 |
-
----
-
-## 两种用法
-
-### 方式一：双击 exe（推荐，跟 Panoply 一样）
-
-打包好的目录结构（与 Panoply 的 `exe + jars` 同构）：
-
-```
-NCSight/
-├── NCSight.exe          ← 双击它，启动图形界面
-├── ncsight-cli.exe      ← 命令行版，批量出图用
-└── _internal/           ← 依赖、离线底图、出图预设（不能删、不能单独移动）
-```
-
-把它整个拷到桌面或任意位置，双击 `NCSight.exe`，然后
-`文件 → 打开数据集…` 即可。**不需要装 Python，不需要装 conda。**
-
-> `_internal` 必须和 exe 待在一起 —— 跟 Panoply 要求 jars 文件夹不能移动是一个道理。
-
-### 方式二：从源码跑（开发用）
-
-```bash
-pip install -e ".[all]"
-ncsight gui  data.nc          # 图形界面
-ncsight plot data.nc -v sst -o sst.png   # 命令行
-```
 
 ---
 
@@ -93,17 +90,14 @@ NCSight.exe --selftest  你的数据.nc
 
 ---
 
-## 一分钟上手（源码方式）
+## 快速上手（命令行与 GUI）
 
 ```bash
-# 环境（本项目固定使用这个 conda 环境）
-<conda_env>\python.exe
-
-# 装依赖
+# 建议使用 Python 3.10+ 虚拟环境或 conda 环境
 pip install -e ".[all]"          # 或按需： pip install -e ".[geo,colormaps,gui]"
 
 # 打开图形界面
-ncsight gui  <data_dir>\JPSS1_VIIRS.20180105.L3m.DAY.SST.sst.4km.nc
+ncsight gui  path/to/your_data.nc
 
 # 或者完全不用界面，命令行出图
 ncsight info  data.nc                                            # 看数据结构
@@ -189,6 +183,7 @@ ncsight/
 │       ├── plot_view.py      画布 + 取值/缩放/平移/圈选
 │       ├── dialogs.py        导出/动画/批量/关于
 │       └── panels/           数据 · 色标 · 地图 · 筛选分析 · 版式
+├── docs/                     文档（使用说明 / 时序分析指南 / 截图）
 ├── scripts/release.py        版本发布辅助
 ├── tests/                    自包含测试（现场生成迷你 nc，不依赖真实数据）
 ├── CHANGELOG.md              更新日志（Keep a Changelog）
@@ -315,6 +310,7 @@ python -m pytest -q
 - OBPG 风格的**交错存储** `palette` 变量
 - 纬度递减（与真实 L3 产品一致）
 - 完整的 CF 属性
+- 以及 `tests/test_regressions.py` 中的 27 项 P0/P1 与 GUI 对话框回归测试（总计 279 项测试）
 
 所以这几个最容易出错的点都被回归测试钉住了。
 
@@ -329,7 +325,6 @@ python -m pytest -q
 
 ## 与 Panoply 的对应关系
 
-完整的逐模块对照见工作区根目录的 `Panoply拆解报告.html`。
 简表：
 
 | Panoply | NCSight |
@@ -357,9 +352,9 @@ python -m pytest -q
 本项目采用 onedir 打包（依赖是独立的 `.dll`/`.pyd` 文件，用户可直接替换），
 已满足这一条；完整的组件清单与合规说明见 **[THIRD_PARTY.md](THIRD_PARTY.md)**。
 
-> 如果你需要**完全不受 LGPL 约束**的版本：NCSight 的核心与命令行版
+> 如果你需要**不依赖 Qt** 的版本：NCSight 的核心与命令行版
 > **完全不依赖 Qt**（`tests/test_purity.py` 会持续验证这条约束），
-> 可以只使用 `ncsight-cli.exe`。
+> 可以只使用 `ncsight-cli.exe`（注意：打包版 CLI 如含 `cartopy`，仍需遵守 `cartopy` 的 LGPL-3.0 要求，详见 `THIRD_PARTY.md`）。
 
 ---
 
@@ -367,7 +362,7 @@ python -m pytest -q
 
 如果这个工具帮到了你的研究，可以在论文里这样写：
 
-> 数据处理与可视化使用 NCSight（https://github.com/USERNAME/ncsight）。
+> 数据处理与可视化使用 NCSight（https://github.com/mozhaolong/NCSight）。
 
 配色方案建议一并引用其原始作者：
 
@@ -381,14 +376,16 @@ python -m pytest -q
 ## 参与开发
 
 ```bash
-git clone https://github.com/USERNAME/ncsight.git
-cd ncsight
+git clone https://github.com/mozhaolong/NCSight.git
+cd NCSight
 pip install -e ".[all]"      # 全套依赖（含界面、投影、分析）
 python -m pytest -q          # 测试不依赖任何真实数据文件
+ruff check ncsight tests scripts
 ```
 
 提交信息建议用 [Conventional Commits](https://www.conventionalcommits.org/)
-（`feat:` / `fix:` / `docs:` / `test:` / `release:`）。
+（`feat:` / `fix:` / `refactor:` / `docs:` / `test:` / `release:`）。
 
-CI 会在 Linux 与 Windows、Python 3.10 与 3.12 上跑测试，并检查一条硬约束：
+CI 会在 Linux 与 Windows、Python 3.10 与 3.12 上跑测试，运行 `ruff check`，
+并通过 `minimal-deps` 任务验证最小核心依赖（无 GUI / 无 cartopy）可用：
 **`ncsight/core/` 不得依赖 GUI 库** —— 否则命令行版在服务器 / 超算上就跑不了。

@@ -129,7 +129,6 @@ def configure_cartopy(verbose: bool = False) -> Optional[str]:
 # matplotlib：保证有可写的缓存目录
 # --------------------------------------------------------------------------
 def configure_matplotlib(verbose: bool = False) -> Optional[str]:
-    bd = bundle_dir()
     # 先用用户目录；不可写就退到临时目录
     primary = os.path.join(user_data_dir(), "mplconfig")
     if _writable(primary):

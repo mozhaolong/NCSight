@@ -18,7 +18,9 @@ class TestExportGrid:
         assert "lon" in lines[0] and "lat" in lines[0]
         cols = lines[1].split(",")
         assert len(cols) == 3
-        float(cols[0]); float(cols[1]); float(cols[2])
+        float(cols[0])
+        float(cols[1])
+        float(cols[2])
 
     def test_默认跳过NaN(self, field, tmp_path):
         p = ex.export_grid_csv(field, str(tmp_path / "g.csv"))

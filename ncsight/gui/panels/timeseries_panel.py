@@ -19,13 +19,12 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout,
-                               QGroupBox, QHBoxLayout, QLabel, QListWidget,
-                               QListWidgetItem, QPushButton, QScrollArea,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QGridLayout,
+                               QHBoxLayout, QListWidget,
+                               QListWidgetItem, QVBoxLayout, QWidget)
 
 from ...core.indicators import INDICATOR_CATALOG
-from ...core.series import STATS, SeriesBuilder
+from ...core.series import STATS
 from ..theme import UI
 from .base import PanelBase, Section, button, label, two_col
 
@@ -110,7 +109,8 @@ class TimeSeriesPanel(PanelBase):
         h.setSpacing(4)
         b_all = button("全选", lambda: self._set_all(True))
         b_none = button("全不选", lambda: self._set_all(False))
-        h.addWidget(b_all); h.addWidget(b_none)
+        h.addWidget(b_all)
+        h.addWidget(b_none)
         s3.add_widget(row)
         lay.addWidget(s3)
 

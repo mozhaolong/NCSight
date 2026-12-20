@@ -44,7 +44,8 @@ class AnalysisPanel(PanelBase):
         s.add_widget(grid)
         s.add_widget(label(
             "「距平图」会同时把色表切到 balance 并把色标居中于零；"
-            "若要看相对自身时间平均的距平，请在命令行用 analyze。", wrap=True))
+            "若要看相对自身时间平均的距平，请使用菜单「分析 → 计算距平（相对时间平均）」。",
+            wrap=True))
         lay.addWidget(s)
         self.section_quick = s
 

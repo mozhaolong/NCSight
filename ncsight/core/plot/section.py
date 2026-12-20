@@ -58,10 +58,8 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
         except Exception:                               # noqa: BLE001
             pass
 
-    # 海洋学惯例：深度向下
-    if fd.y_role is AxisRole.VERT and not spec.invert_y:
-        ax.invert_yaxis()
-    elif spec.invert_y:
+    # 海洋学惯例：垂向默认深度向下；spec.invert_y 可反向切换
+    if (fd.y_role is AxisRole.VERT) != bool(spec.invert_y):
         ax.invert_yaxis()
 
     if spec.show_grid:
@@ -70,8 +68,11 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
     xlabel = spec.xlabel or {AxisRole.LON: "经度", AxisRole.LAT: "纬度",
                              AxisRole.TIME: "时间"}.get(fd.x_role, fd.x_name)
     ylabel = spec.ylabel or fd.y_name
-    if fd.y_role is AxisRole.VERT and fd.attrs.get("units"):
-        ylabel = "%s [%s]" % (fd.y_name, fd.attrs.get("units"))
+    if fd.y_role is AxisRole.VERT:
+        y_axis = source.axes.get(fd.y_name)
+        y_units = y_axis.units if y_axis else ""
+        if y_units:
+            ylabel = "%s [%s]" % (fd.y_name, y_units)
     apply_labels(ax, spec, fd, xlabel, ylabel)
     style.tidy_axes(ax, grid=False, box=True)
 

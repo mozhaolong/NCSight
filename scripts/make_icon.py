@@ -90,7 +90,6 @@ def draw(size: int):
 
     p.end()
 
-    buf = io.BytesIO()
     from PySide6.QtCore import QBuffer, QIODevice
     qbuf = QBuffer()
     qbuf.open(QIODevice.WriteOnly)

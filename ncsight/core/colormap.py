@@ -103,7 +103,6 @@ def read_cpt(path: str) -> Optional[Colormap]:
         return None
     model = "RGB"
     stops: List[Tuple[float, Tuple[float, float, float]]] = []
-    hard_stops: List[Tuple[float, Tuple[float, float, float]]] = []
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as fh:
             for raw in fh:
@@ -140,6 +139,8 @@ def read_cpt(path: str) -> Optional[Colormap]:
 
     zs = np.array([s[0] for s in stops], dtype="float64")
     cs = np.array([s[1] for s in stops], dtype="float64")
+    order = np.argsort(zs, kind="mergesort")
+    zs, cs = zs[order], cs[order]
     lo, hi = float(zs.min()), float(zs.max())
     if hi <= lo:
         return None
@@ -396,11 +397,16 @@ def resolve_colormap(name: str = "auto",
     """
     cmap: Optional[Colormap] = None
 
-    # 1) 文件内嵌调色板
-    if name in ("auto", "__auto__", "embedded", "palette") and palette_array is not None:
+    # 1) 用户明确指定的色表文件
+    if cmap is None and table_path:
+        cmap = read_table_any(table_path)
+
+    # 2) 文件内嵌调色板
+    if cmap is None and name in ("auto", "__auto__", "embedded", "palette") \
+            and palette_array is not None:
         cmap = obpg_palette(palette_array)
 
-    # 2) 明确的文件路径
+    # 3) 明确的文件路径（通过 name 传入）
     if cmap is None and name and (os.path.sep in name or name.lower().endswith(
             (".cpt", ".act", ".rgb", ".gct", ".pal"))):
         cmap = read_table_any(name)
