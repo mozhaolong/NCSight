@@ -590,6 +590,9 @@ class MainWindow(QMainWindow):
         """
         if self._source is None:
             return
+        # 导出全分辨率渲染进行中时，不要用预览请求抢占/覆盖导出任务
+        if self._export_pending is not None:
+            return
         spec = self._collect_spec()
         spec = spec.clone(screen_cells=self._screen_cells(spec))
         self._render_seq += 1
@@ -680,7 +683,9 @@ class MainWindow(QMainWindow):
             first = error.splitlines()[0] if error else "未知错误"
             self.hint_label.setText("渲染失败：%s" % first)
             print(error)
-            self._export_pending = None
+            if self._export_pending is not None:
+                self._export_pending = None
+                self._error("导出失败", "全分辨率渲染失败：\n%s" % first)
             return
 
         self._last_error = ""
@@ -809,12 +814,21 @@ class MainWindow(QMainWindow):
             return
         ref_path = self._series_paths[0] if is_series else self._source.path
         stem = os.path.splitext(os.path.basename(ref_path))[0]
-        default = os.path.join(self._prefs.get("last_dir", ""),
+        base_dir = self._prefs.get("last_dir", "")
+        if not base_dir or not os.path.isdir(base_dir):
+            base_dir = os.path.dirname(ref_path) or os.path.expanduser("~")
+        default = os.path.join(base_dir,
                                "%s_%s.png" % (stem, spec.variable or spec.kind))
         dlg = dialogs.ExportImageDialog(self, default)
         if dlg.exec() != dlg.Accepted:
             return
         v = dlg.values()
+        if not v.get("path"):
+            self._error("导出失败", "保存路径不能为空。")
+            return
+
+        # 停掉挂起的防抖重绘，避免预览请求把导出 req_id 抢占掉导致静默丢弃
+        self._render_timer.stop()
 
         # ★ 不能直接保存屏幕上那张 ★
         # 屏幕渲染是按画布像素降采样过的（不这么做交互就会卡死十几秒），
@@ -833,6 +847,9 @@ class MainWindow(QMainWindow):
             path = save_figure(result.fig, job["path"], fmt=job["format"],
                                dpi=int(job["dpi"]),
                                transparent=bool(job["transparent"]))
+            out_dir = os.path.dirname(path)
+            if out_dir:
+                self._prefs["last_dir"] = out_dir
             d = result.data
             n = d.values.size if d is not None else 0
             self.hint_label.setText("已导出 %s" % path)
@@ -1056,6 +1073,9 @@ class MainWindow(QMainWindow):
     def analyze_region_series(self) -> None:
         if self._source is None:
             return
+        # 导出全分辨率渲染进行中时，不要用预览请求抢占/覆盖导出任务
+        if self._export_pending is not None:
+            return
         spec = self._collect_spec()
         vi = self._source.variables.get(spec.variable)
         if vi is None or vi.ndim < 3:
@@ -1107,6 +1127,9 @@ class MainWindow(QMainWindow):
 
     def analyze_vector_magnitude(self) -> None:
         if self._source is None:
+            return
+        # 导出全分辨率渲染进行中时，不要用预览请求抢占/覆盖导出任务
+        if self._export_pending is not None:
             return
         spec = self._collect_spec()
         vi = self._source.variables.get(spec.variable)

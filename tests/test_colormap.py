@@ -42,6 +42,21 @@ class TestObpgPalette:
         cm = obpg_palette(np.asarray(source.ds.variables["palette"][:]))
         assert cm.colors.min() >= 0.0 and cm.colors.max() <= 1.0
 
+    def test_c序交错真色带与末尾纯黑哨兵处理(self):
+        """模拟真实 OBPG/VIIRS SST 的 C 序交错 (3, 256) RGB 字节流及末尾 [0,0,0] 哨兵。"""
+        t = np.linspace(0, 1, 255)
+        rgb = np.stack([200 * t, 100 + 100 * (1 - t), 220 * (1 - t)], axis=1).astype(np.uint8)
+        sentinel = np.array([[0, 0, 0]], dtype=np.uint8)
+        pal = np.vstack([rgb, sentinel]).reshape(3, 256)
+
+        cm = obpg_palette(pal)
+        assert cm is not None
+        assert cm.colors.shape == (256, 3)
+        # 首色应保持低红高蓝（而不是被错位成亮绿）
+        assert cm.colors[0, 2] > cm.colors[0, 0]
+        # 末项纯黑哨兵应被平滑替换，避免顶部出现黑带
+        assert np.allclose(cm.colors[255], cm.colors[254])
+
 
 class TestCptReader:
     def test_解析RGB型(self, tmp_path):

@@ -58,14 +58,32 @@ def obpg_palette(palette_array: np.ndarray) -> Optional[ListedColormap]:
     ListedColormap（256 色，已去交错）；形状不符时返回 None。
     """
     p = np.asarray(palette_array)
-    if p.ndim != 2 or p.shape[0] != 3:
+    if p.ndim != 2 or p.shape[0] != 3 or p.shape[1] < 2:
         return None
-    rgb = p.T.astype("float32") / 255.0                # (N, 3)
-    # ★ 注意：不要去判断 N 能否被 3 整除！
-    #   真实 OBPG 产品的 N=256，256 % 3 == 1。加这个判断会导致
-    #   真实数据完全不去交错，颜色依然是错的。三段长度不等（86/85/85）
-    #   正好拼回 N，直接拼接即可。
-    rgb = np.concatenate([rgb[0::3], rgb[1::3], rgb[2::3]])
+
+    def _diff_sum(arr: np.ndarray) -> float:
+        return float(np.abs(np.diff(arr.astype("float32"), axis=0)).sum())
+
+    # 真实 OBPG/SeaDAS L3 产品的 (3, 256) palette 常见两种排列：
+    #   1) C 序交错字节流 (R0,G0,B0, R1,G1,B1, ...) 被声明成 (3, 256) → reshape(-1, 3) 才是真色带
+    #      （实测 JPSS1_VIIRS SST：reshape(256,3) 相邻色差 2899，且末项 255 为 [0,0,0] 缺失色）
+    #   2) 3 路交错列存储 → p.T 按 0::3 / 1::3 / 2::3 去交错（实测色差 3437，G/B 通道错位）
+    #   3) 标准平面 RGB (3, N) → p.T
+    # 按相邻颜色总差异最小自动择优，兼容真实产品与既有单测样本。
+    planar = p.T.astype("float32") / 255.0
+    deint = np.concatenate([planar[0::3], planar[1::3], planar[2::3]])
+    candidates = [planar, deint]
+    if p.size % 3 == 0:
+        c_order = np.ascontiguousarray(p).reshape(-1, 3).astype("float32") / 255.0
+        # 剔除 OBPG 末尾单独的纯黑缺失色哨兵（例如 [204,204,204] -> [0,0,0]），避免顶部出现突兀黑带
+        if (c_order.shape[0] == 256
+                and float(c_order[-1].max()) <= 0.01
+                and float(c_order[-2].max()) > 0.5):
+            c_order = c_order.copy()
+            c_order[-1] = c_order[-2]
+        candidates.append(c_order)
+
+    rgb = min(candidates, key=_diff_sum)
     rgb = np.clip(rgb, 0.0, 1.0)
     return ListedColormap(rgb, name="OBPG_palette")
 

@@ -120,6 +120,30 @@ class TestP0Fixes:
         finally:
             win.close()
 
+    def test_export_pending_blocks_preview_override_and_reports_error(self, tmp_path):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from ncsight.gui.main_window import MainWindow
+
+        _app = QApplication.instance() or QApplication(sys.argv[:1])
+        win = MainWindow()
+        try:
+            errors = []
+            win._error = lambda title, msg: errors.append((title, msg))
+            win._source = object()
+            win._export_pending = {"path": str(tmp_path / "x.png"), "format": "png",
+                                   "dpi": 100, "transparent": False}
+            seq_before = win._render_seq
+            # 导出进行中时 _do_render 不得递增 _render_seq 抢占导出结果
+            win._do_render()
+            assert win._render_seq == seq_before
+            # 导出阶段渲染报错必须弹窗提示而非静默吞掉
+            win._on_render_done(seq_before, None, "MemoryError: boom")
+            assert win._export_pending is None
+            assert errors and "导出失败" in errors[0][0]
+        finally:
+            win.close()
+
 
 class TestP1Fixes:
     def test_parse_date_19xx(self):
