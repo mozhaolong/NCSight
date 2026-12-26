@@ -18,11 +18,20 @@
 
 ### 新增
 - Phase 1（方案 A）新增能力：
-
   - **engineering 项目治理骨架**：新增 `docs/README.md`、`CHANGELOG.md`、`docs/` 与 `docs/phase1-sst-and-p0-fixes.md`，明确范围冻结、真相源、验证门与归档约定
   - **场景预设全入口接入**：GUI 主窗口顶部新增「场景预设」一键切换栏（下拉 + 应用 + 存为预设，保留当前变量与切片）；CLI `plot` / `batch` / `animate` 支持 `--preset <名称>`，且 `--spec` 传入不存在的路径时自动回退到内置/用户预设名解析；内置 6 套预设清理硬编码 `SST [degree_C]` 标签，套用到任意变量不再污染色标标题
   - **渲染诊断可见化**：`RenderResult` 新增 `warnings` 字段并在 GUI 顶部展示；`map_plot.py` 中原先静默吞掉的掩膜/底图/降级异常改为可读中文诊断提示
   - **高质量默认成图能力**：`coarsen_nanmean()` `nanmean` 分块聚合降采样（稀疏云洞场有效像元覆盖率显著提升）、`OverlaySpec.resolution="auto"` 自适应海岸线精度并在离线高精度缺失时平滑降级告警、`fit_data=True` 强制按真实数据 1%~99% 拟合色标范围
+- Phase 2（目标 `v0.7.5`）新增能力：
+  - **多文件空间合成去云**：新增 `core/composite.py`（`spatial_composite()` 支持 mean / median / min / max / std / count 六种统计、8 日 / 月 / 全量分组、质量标记与区域裁切、流式低内存累加与 `median` 超阈值降采样告警）；CLI 新增 `ncsight composite`（`--period` / `--stat` / `--bbox` / `--quality-var` / `--quality-accept` / `--out-npz` / `--out-count`）
+  - **时序分析工业化**：`PlotSpec` 新增 `series_quality_var` / `series_quality_accept` / `series_min_valid_fraction` / `series_workers` / `series_cache_path`；`TimeSeries` 记录 `valid_fraction` 与跳过原因；`SeriesBuilder` 支持质量过滤、最低有效覆盖率阈值、`ProcessPoolExecutor` 多进程（Windows `spawn` 安全）与 JSONL 断点续跑缓存
+  - **时序完整导出**：`export_series_csv(ts, path)` 输出 `time, value, valid_fraction` 三列；新增 `export_indicators_report(ts, indicators, path, fmt="csv"|"json"|"md")` 导出全部 14 项科学指标完整报告（含元信息、覆盖率、数据来源与警告，不截断指标行）；CLI `timeseries` 新增 `--quality-var` / `--quality-accept` / `--min-valid-fraction` / `--workers` / `--cache` / `--out-csv` / `--out-report`
+  - **可取消任务中心与脱敏错误**：新增 `gui/task_center.py`（`BackgroundTaskRunner`、`TaskCenterBar`、`friendly_error_message()`）；`RenderService` 支持协作取消令牌、按 `req_id` 隔离过期进度与非阻塞 `shutdown()`；`DatasetListModel` / `DatasetListView` 将文件列表重构为 `QListView` 虚拟化模型（2,580+ 文件毫秒级加载）
+  - **GUI 对话框闭环**：新增 `CompositeDialog`；`ExportDataDialog` 支持时序 CSV 与完整指标报告（CSV / JSON / Markdown）及合成场 CSV / NPZ；`BatchDialog` 新增并行进程数与跳过已存在；`ProgressDialog` 拦截关闭/Esc 真取消
+  - **双图卷帘对比工作台**：新增 `gui/compare_view.py`（`CompareView` 支持 `swipe` 像素级卷帘拖动、`side_by_side` 防黏连并排 + 公共色标、`diff` 自动居零差值图 `B − A`、左右互换、同步色标与高分辨率 PNG 导出、形状不一致中文提示）
+  - **画布交互增强**：`PlotView` 新增滚轮以光标为中心缩放与经纬度边界钳位、右键菜单（复制图像/当前点数值、重置视图、设为对比图 A/B）、加载中轻量提示层与 `clear()` / `prepare()` 状态清理
+  - **渲染提速与多图防文字黏连**：新增 `core/cache.py` 线程安全 LRU 场缓存；`PlotSpec` 新增 `on_cancel` 契约与 `RenderCancelledError`；规则经纬网格 `PlateCarree` 改用 `imshow` 快车道（非均匀/2D 曲线网格自动回退 `pcolormesh`）；`series_plot.py` 重构为独立 `GridSpec` 多面板 + 底部多列摘要卡片，新增 `layout_multi_axes()` / `check_text_overlaps()` / `assert_no_label_overlap()`
+  - **主窗口总集成**：`MainWindow` 嵌入可取消任务条并统一接入渲染进度/取消/脱敏错误、`PlotView.set_loading()` 与 `TimeSeriesPanel.clearRequested`；`分析 → 多日合成去云…` 后台合成并绘制合成场、顶部摘要提示与合成场导出；中央区升级为 `QStackedWidget` 接入 `CompareView` 与 `pin_compare_slot()`；记录 `_last_series` / `_last_indicators` / `_last_composite` 并打通时序与合成场导出；动画/批量取消不再伪报成功，批量透传 `workers` / `skip_existing`，MP4 降级 GIF 展示真实 `.gif` 路径
 
 ### 修复
 - `v0.7.4` 之后、Phase 1 之前的既有修复：
@@ -36,12 +45,33 @@
   - **批量与 CLI**：`--over-dim` 模板未含 `{index}`/`{dimval}` 时自动追加 `_{dim}_{dimval}` 并填入真实坐标值，重复输出路径自动追加序号防静默覆盖，`write_batch_report()` 自动创建父目录；CLI 统一捕获异常并返回清晰中文错误与非 0 退出码
   - **GUI 高频交互**：修复 `DataPanel` 切换变量不重建维度切片控件并清理不兼容 `spec.select`、非法 bbox 给出内联提示；修复 `ScalePanel`「贴合数据 1%~99%」按钮失效并回显实际解析色表名与有效范围；修复工具栏末两个按钮文字溢出（短文案 + `checkable` 同步）；无数据/无图时禁用导出/分析/保存等动作；修复 `_bump_font` 连续调号失效、`SourcePanel` 未选中误清空全部与变量树行高裁切；新增全局拖拽打开 `.nc`/文件夹与最近文件子菜单；修复 `theme.py` 复选框选中无勾号与浅灰面板白底补丁
   - **工程与发布门禁加固**：`scripts/build_exe.py` 每次自检使用独立临时报告并校验修改时间/退出码/FAIL 项，失败返回非 0，去除本机路径硬编码并支持 `--sample` 与现场生成迷你测试 nc；`scripts/release.py` 的 `bump --commit` 仅暂存受控发布文件（禁止 `git add -A`），`check` 增加未发布提交登记漂移与 `pyproject.toml` 阶段分类器一致性校验
+- Phase 2（目标 `v0.7.5`）修复：
+  - **取消与降级**：动画/批量取消（`AnimationCancelledError` 或 `BatchResult.cancelled`）明确提示「任务已取消」，不再伪报成功；`animate()` 在 `try/finally` 中释放 Figure、拒绝沿最后两维空间维做动画、MP4 编码失败降级 GIF 返回真实 `.gif` 路径
+  - **渲染服务**：协作取消清空排队请求且不再按错误回调；过期请求进度按 `req_id` 隔离不污染新任务；`shutdown()` 非阻塞收尾避免主线程死锁；`export_image()` 全分辨率导出请求不再被预览请求抢占
+  - **时序面板状态机**：修复模式开关勾选/取消不触发通知、只画功率谱/全部指标被 `apply` 覆盖、进入时序前地图色标参数备份与退出恢复；`clearRequested` 同步清理主窗口数据集清单与时序结果状态；`qual_*` 质量变量自动探测与绑定回填
+  - **空间合成**：质量标记必须在降采样前与主变量逐像元对齐，形状不一致文件跳过并告警；缺质量变量文件记录诊断警告；坏文件/无有效数据文件跳过并记录原因，不产出静默错误合成场；跨日界线全读超限时统一步长降采样并告警
+  - **多图与布局**：`series_plot.py` 长 Y 轴标签两行折行与单位美化、时间轴 `AutoDateLocator(4~7)` + `ConciseDateFormatter`、连续共享时间轴隐藏冗余 X 刻度、底部统计框独立 GridSpec 卡片区彻底避免压 X 轴；并排对比标题短标题化、右侧隐藏重复 Y 标签防止文字黏连
+  - **批量与导出**：`export_grid_csv` 改为分块流式写出并保持 `"%.8g"` 精度；批量 `--over-dim` 重复文件名不再覆盖；`ProgressDialog` 点 X/Esc 真正触发取消；动画帧范围 `start/stop` 与批量 `workers` / `skip_existing` 生效
+  - **列表虚拟化**：`SourcePanel` 与 `TimeSeriesPanel` 切换为虚拟化模型，移除逐文件控件创建，修复无选中误删全部与激活项状态刷新
+
+### 性能
+- Phase 2（目标 `v0.7.5`）性能优化：
+  - 规则经纬网格 `PlateCarree` 走 `imshow` 快车道，避免构建数千万 `pcolormesh` 四边形；非均匀或 2D 曲线网格自动回退
+  - 线程安全 LRU 场缓存（默认 8 项，键含路径/mtime/大小/变量/切片/区域/格点上限/掩膜）避免重复读盘与重复降采样，调色标/标题/范围/等值线秒出
+  - 空间合成逐文件流式累加，常驻内存仅固定几个累加器；`median` 总元素超 4,000 万时自动统一降采样并写入警告
+  - 时序读取与指标计算支持 `ProcessPoolExecutor` 多进程并行与断点续跑缓存；2,580+ 文件列表虚拟化毫秒级加载
+  - 批量出图支持多进程并行与断点续跑跳过已存在输出
 
 ### 文档与工程
-- 刷新 `docs/images/map-sst.png` 与 `docs/images/gui-main.png` 为基于真实 VIIRS SST 数据的最新默认成图与三栏中文界面截图
-- 修正 `README.md`、`docs/使用说明.md`、`docs/时序分析使用指南.md` 中数据格式支持、GUI/CLI 与 Python Core API 能力边界、预设用法、批量报告与 `--over-dim` 说明、时序导出与 `neff`/名义 p 值口径等图文不符与过度承诺
-- 将旧版 Gemini 生成文档归档至 `docs/archive/` 并标注历史快照说明；补齐 `pyproject.toml` 的 `Production/Stable` 分类器
-- 新增 `tests/test_release_and_build.py`、`tests/test_sst_rendering.py`、`tests/test_p0_data_cli.py`、`tests/test_gui_p0.py` 及 T5 端到端集成测试，全量测试规模达 367 项
+- Phase 1 文档与工程：
+  - 刷新 `docs/images/map-sst.png` 与 `docs/images/gui-main.png` 为基于真实 VIIRS SST 数据的最新默认成图与三栏中文界面截图
+  - 修正 `README.md`、`docs/使用说明.md`、`docs/时序分析使用指南.md` 中数据格式支持、GUI/CLI 与 Python Core API 能力边界、预设用法、批量报告与 `--over-dim` 说明、时序导出与 `neff`/名义 p 值口径等图文不符与过度承诺
+  - 将旧版 Gemini 生成文档归档至 `docs/archive/` 并标注历史快照说明；补齐 `pyproject.toml` 的 `Production/Stable` 分类器
+  - 新增 `tests/test_release_and_build.py`、`tests/test_sst_rendering.py`、`tests/test_p0_data_cli.py`、`tests/test_gui_p0.py`
+- Phase 2 文档与工程：
+  - 刷新 `docs/images/series-diagnostic.png` 为最新多面板时序诊断图（36 个月典型合成海温序列，含线性趋势/滑动平均/距平/季节循环/功率谱与统计摘要卡片，`check_text_overlaps()` 验证 0 处文字重叠）
+  - 更新 `README.md`、`docs/使用说明.md`、`docs/时序分析使用指南.md`：补充多文件空间合成去云（GUI 入口 + CLI `ncsight composite`）、时序质量过滤/缺失率阈值/多进程/断点续跑缓存/CSV 与 14 项指标报告导出、双图卷帘对比（swipe/并排/差值）、可取消任务中心、`imshow`+LRU 缓存提速说明；修正“待 Phase 2 开放时序 CSV 导出”等旧表述
+  - 新增 `tests/test_phase2_integration.py` 端到端集成测试（任务条取消与脱敏错误、对比槽自动切换与退出、空间合成加载与导出、时序记录与 CSV/指标 JSON 导出、多面板诊断图零文字重叠、动画/批量取消与降级 GIF）；全量测试规模达 466 项（465 passed / 1 skipped）
 
 ---
 
