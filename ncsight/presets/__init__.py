@@ -81,6 +81,27 @@ def load_preset(name: str) -> PlotSpec:
     return PlotSpec.load(p)
 
 
+def resolve_preset_spec(name_or_path: str) -> PlotSpec:
+    """按「本地 YAML 路径 / 预设名（可带 .yaml 后缀）」解析成 PlotSpec。
+
+    优先把已存在的路径当配置文件读取；否则依次在内置与用户预设目录中按
+    预设名查找。供 CLI `--spec` 回退与 `--preset` 共用。
+    """
+    raw = str(name_or_path or "").strip()
+    if not raw:
+        raise KeyError("预设名或配置文件路径不能为空")
+    if os.path.isfile(raw):
+        return PlotSpec.load(raw)
+    base = os.path.basename(raw)
+    p = preset_path(raw) or preset_path(base)
+    if p is None and not base.lower().endswith((".yaml", ".yml")):
+        p = preset_path(base + ".yaml")
+    if p is None:
+        raise KeyError("没有这个预设或配置文件：%s（可用预设：%s）"
+                       % (raw, ", ".join(preset_names())))
+    return PlotSpec.load(p)
+
+
 def save_preset(name: str, spec: PlotSpec) -> str:
     """把当前绘图参数存成新预设到可写的用户预设目录（供 GUI「另存为预设」用）。"""
     import re

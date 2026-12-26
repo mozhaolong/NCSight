@@ -130,7 +130,10 @@ def _index_range(axis, lo: float, hi: float) -> tuple:
     i0 = max(0, min(i0, n))
     i1 = max(0, min(i1, n))
     if i1 <= i0:
-        return 0, n
+        lo_v, hi_v = float(a.min()), float(a.max())
+        raise ValueError(
+            "请求的区间 [%g, %g] 完全落在坐标轴范围 [%g, %g] 之外，无任何命中格点"
+            % (lo, hi, lo_v, hi_v))
     return i0, i1
 
 
@@ -199,6 +202,7 @@ class NcSource:
                 dims=var.dimensions,
                 size=var.shape[0],
                 values=vals,
+                axis=self._attr(var, "axis", ""),
             )
             self.axes[name] = ax
             role_by_dim[name] = ax.role
@@ -236,7 +240,7 @@ class NcSource:
                 standard_name=str(attrs.get("standard_name", "")),
                 kind=kind,
                 is_coordinate=is_coord,
-                suggested_range=detect_suggested_range(attrs),
+                suggested_range=detect_suggested_range(attrs, dtype=str(var.dtype)),
                 fill_value=detect_fill_value(attrs),
                 scale_factor=float(attrs.get("scale_factor", 1.0) or 1.0),
                 add_offset=float(attrs.get("add_offset", 0.0) or 0.0),
@@ -359,9 +363,16 @@ class NcSource:
             # 维度没有同名变量 → 用序号代替
             return np.arange(self.dims.get(name, 0), dtype="float64")
         var = self.ds.variables[name]
+        try:
+            prev = bool(var.get_auto_maskandscale())
+        except Exception:                               # noqa: BLE001
+            prev = True
         var.set_auto_maskandscale(False)
-        arr = np.asarray(var[:], dtype="float64")
-        var.set_auto_maskandscale(True)
+        try:
+            arr = np.asarray(var[:], dtype="float64")
+        finally:
+            # 无论读取是否异常都恢复原来的自动解包状态
+            var.set_auto_maskandscale(prev)
         return arr
 
     def _decode(self, raw, vi: VarInfo) -> np.ndarray:
@@ -444,22 +455,19 @@ class NcSource:
             ya = self.axes.get(y_dim)
             xr = xa.role if xa else AxisRole.OTHER
             yr = ya.role if ya else AxisRole.OTHER
-            try:
-                if xr is AxisRole.LON and yr is AxisRole.LAT:
-                    if float(bbox[1]) < float(bbox[0]):
-                        return None                     # 跨日界线交由 subset_bbox 拼接
-                    xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
-                    ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
-                elif xr is AxisRole.LAT and yr is AxisRole.LON:
-                    if float(bbox[1]) < float(bbox[0]):
-                        return None                     # 跨日界线交由 subset_bbox 拼接
-                    xs, xe = _index_range(x, float(bbox[2]), float(bbox[3]))
-                    ys, ye = _index_range(y, float(bbox[0]), float(bbox[1]))
-                elif xr in (AxisRole.OTHER,) and yr in (AxisRole.OTHER,):
-                    xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
-                    ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
-            except Exception:                           # noqa: BLE001
-                xs, xe, ys, ye = 0, int(x.size), 0, int(y.size)
+            if xr is AxisRole.LON and yr is AxisRole.LAT:
+                if float(bbox[1]) < float(bbox[0]):
+                    return None                     # 跨日界线交由 subset_bbox 拼接
+                xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
+                ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
+            elif xr is AxisRole.LAT and yr is AxisRole.LON:
+                if float(bbox[1]) < float(bbox[0]):
+                    return None                     # 跨日界线交由 subset_bbox 拼接
+                xs, xe = _index_range(x, float(bbox[2]), float(bbox[3]))
+                ys, ye = _index_range(y, float(bbox[0]), float(bbox[1]))
+            elif xr is AxisRole.OTHER and yr is AxisRole.OTHER:
+                xs, xe = _index_range(x, float(bbox[0]), float(bbox[1]))
+                ys, ye = _index_range(y, float(bbox[2]), float(bbox[3]))
 
         ny, nx = ye - ys, xe - xs
         if ny < 2 or nx < 2:

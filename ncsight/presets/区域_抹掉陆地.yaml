@@ -18,7 +18,7 @@ log: false
 center_zero: false
 show_colorbar: true
 colorbar_location: right
-colorbar_label: SST [degree_C]
+colorbar_label: null
 colorbar_ticks: null
 projection: Mercator
 lon0: 0.0
