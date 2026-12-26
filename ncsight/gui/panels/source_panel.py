@@ -16,11 +16,11 @@ from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QPlainTextEdit,
-                               QPushButton, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QPlainTextEdit, QPushButton, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ...core.detect import VarKind
+from ..task_center import DatasetListView
 from ..theme import UI
 from .base import label
 
@@ -131,14 +131,17 @@ class SourcePanel(QWidget):
         row.addWidget(self.btn_add_dir)
         dl.addLayout(row)
 
-        self.ds_list = QListWidget()
+        # 使用 QListView + DatasetListModel 虚拟化渲染：2,580+ 文件毫秒级加载
+        self.ds_list = DatasetListView()
+        self.ds_model = self.ds_list.dataset_model()
         self.ds_list.setMaximumHeight(108)
         self.ds_list.setToolTip("单击切换当前数据集；双击变量列表里的变量即出图")
-        self.ds_list.itemClicked.connect(self._on_dataset_clicked)
-        self.ds_list.itemSelectionChanged.connect(self._update_remove_enabled)
+        self.ds_list.clicked.connect(self._on_dataset_clicked)
+        self.ds_list.selectionModel().selectionChanged.connect(
+            self._update_remove_enabled)
         self.ds_list.setStyleSheet(
-            "QListWidget{border:1px solid %s;border-radius:5px;background:%s;"
-            "font-size:11.5px;}" % (UI["border"], UI["panel"]))
+            "QListView{border:1px solid %s;border-radius:5px;background:%s;"
+            "font-size:11.5px;outline:0;}" % (UI["border"], UI["panel"]))
         dl.addWidget(self.ds_list)
 
         row2 = QHBoxLayout()
@@ -193,17 +196,8 @@ class SourcePanel(QWidget):
         """刷新数据集列表。paths 由主窗口给出，面板不自己维护副本。"""
         self._datasets = list(paths or [])
         self._active = active or (self._datasets[0] if self._datasets else "")
-        self.ds_list.clear()
-        for p in self._datasets:
-            import os
-            it = QListWidgetItem(os.path.basename(p))
-            it.setToolTip(p)
-            if p == self._active:
-                it.setText("● " + it.text())
-                f = it.font()
-                f.setBold(True)
-                it.setFont(f)
-            self.ds_list.addItem(it)
+        # 模型整体重置，不为每个文件创建 QListWidgetItem，3000 文件也毫秒级
+        self.ds_list.set_datasets(self._datasets, self._active)
         n = len(self._datasets)
         self.ds_title.setText("数据集（%d）" % n)
         if n == 0:
@@ -220,18 +214,41 @@ class SourcePanel(QWidget):
     def active_dataset(self) -> str:
         return self._active
 
-    def _on_dataset_clicked(self, item: QListWidgetItem) -> None:
-        row = self.ds_list.row(item)
+    def _on_dataset_clicked(self, index) -> None:
+        row = -1
+        try:
+            if hasattr(index, "row"):
+                row = int(index.row())
+            else:
+                row = self.ds_list.row(index)
+        except Exception:                                   # noqa: BLE001
+            row = -1
         if 0 <= row < len(self._datasets):
             self.datasetActivated.emit(self._datasets[row])
 
-    def _update_remove_enabled(self) -> None:
+    def set_filter_mode(self, key: str) -> None:
+        """按模式键切换变量过滤下拉（plottable / geo / all）。"""
+        idx = self.filter_combo.findData(key)
+        if idx >= 0:
+            self.filter_combo.setCurrentIndex(idx)
+        else:
+            self._refresh()
+
+    #: 常用别名
+    set_filter = set_filter_mode
+
+    def _update_remove_enabled(self, *_args) -> None:
         """没有选中项时禁用「移除选中」，避免误触清空全部。"""
-        self.btn_remove.setEnabled(bool(self.ds_list.selectedItems()))
+        sel = self.ds_list.selectionModel()
+        has_sel = bool(sel and sel.selectedIndexes())
+        self.btn_remove.setEnabled(has_sel)
 
     def _remove_selected(self) -> None:
-        rows = sorted({self.ds_list.row(i) for i in self.ds_list.selectedItems()},
-                      reverse=True)
+        sel = self.ds_list.selectionModel()
+        if sel is None:
+            self._update_remove_enabled()
+            return
+        rows = sorted({int(i.row()) for i in sel.selectedIndexes()}, reverse=True)
         if not rows:
             # 无选中项时什么都不做，绝不发出空列表（空列表语义是清空全部）
             self._update_remove_enabled()
