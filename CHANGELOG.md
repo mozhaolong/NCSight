@@ -16,17 +16,15 @@
 
 ## [Unreleased]
 
-### 新增
-- 新增 Windows 一键安装程序支持：提供 Inno Setup 6 脚本 `packaging/installer.iss`，`scripts/build_exe.py` 新增 `--installer` 参数、`find_inno_compiler()` 与 `build_installer()`，可生成 `NCSight-<版本>-Setup.exe` 一键安装向导
-
-### 变更
-- 清理文档、脚本与测试中的本机私有路径及内部开发记录，仅保留面向用户的纯净开源内容
+### 计划中
+- （待补充）
 
 ---
 
 ## [0.7.5] - 2026-12-26
 
 ### 新增
+- **Windows 一键安装程序**：提供 Inno Setup 6 安装向导脚本 `packaging/installer.iss`，`scripts/build_exe.py` 支持 `--installer` 自动生成 `NCSight-<版本>-Setup.exe`（支持免管理员一键安装、桌面与开始菜单快捷方式、可选用户 PATH 集成与标准卸载）
 - **场景预设全入口**：GUI 主窗口顶部新增「场景预设」一键切换栏（下拉 + 应用 + 存为预设，保留当前变量与切片）；CLI `plot` / `batch` / `animate` 支持 `--preset <名称>`，且 `--spec` 传入不存在的路径时自动回退到内置 / 用户预设名解析；内置 6 套预设清理硬编码 `SST [degree_C]` 标签，套用到任意变量不再污染色标标题
 - **渲染诊断可见化**：`RenderResult` 新增 `warnings` 字段并在 GUI 顶部展示；`map_plot.py` 中原先被静默忽略的掩膜 / 底图 / 降级异常改为可读中文诊断提示
 - **高质量默认成图**：`coarsen_nanmean()` 支持 `nanmean` 分块聚合降采样（稀疏云洞场有效像元覆盖率显著提升）；`OverlaySpec.resolution="auto"` 自适应海岸线精度，离线高精度缺失时平滑降级并告警；`fit_data=True` 强制按真实数据 1%~99% 拟合色标范围
