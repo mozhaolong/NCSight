@@ -27,6 +27,8 @@ NCSight 保留了 Panoply 最核心的那套「数据 → 切片 → 投影 → 
 - **科学指标与绘图修正**：亚日功率谱小时级精度、去季节后估算有效自由度 `neff`、归一化高斯平滑、多时间步单文件展开、UTM 参数、转置与跨 180° 裁切、投影图拾取/圈选反算、垂直剖面轴单位与反转、用户预设写入可写目录
 - **工程与 CI**：`ruff check` 零报错清零，新增 `tests/test_regressions.py`（27 项回归测试），CI 增加最小核心依赖验证
 
+> 开发分支上的 Phase 1（方案 A）新增与修复已完整登记在 [CHANGELOG.md 的 Unreleased 段落](CHANGELOG.md#unreleased)（真实 SST 默认成图脱胎换骨、场景预设全入口、发布门禁加固等）。
+
 ---
 
 ## 下载与安装
@@ -58,6 +60,7 @@ ncsight timeseries "./data/*.nc" -o trend.png \
 - [时序分析使用指南](docs/时序分析使用指南.md)
 - [更新日志](CHANGELOG.md)
 - [第三方组件与许可说明](THIRD_PARTY.md)
+- 项目治理入口（engineering）：[docs/README.md](docs/README.md) · [CHANGELOG.md](CHANGELOG.md) · `docs/` · `docs/`
 
 ---
 
@@ -69,7 +72,7 @@ ncsight timeseries "./data/*.nc" -o trend.png \
 | 一天几百个逐日文件 | 只能一个个开 | **一次全加进来，直接算趋势/季节/谱** |
 | 出图可复现 | Export CL Script，较绕 | 一个 `PlotSpec` YAML，能进 git |
 | 大网格（4320×8640） | 明显卡顿 | 屏幕按像素降采样，**13.4 秒 → 0.9 秒** |
-| 掩膜 / 距平 / 合成 | 需外部工具 | 内置 |
+| 掩膜 / 距平 / 矢量合成 | 需外部工具 | 内置 |
 
 ---
 
@@ -146,6 +149,19 @@ ncsight plot data.nc --spec sst.plot.yaml --set nbins=9 --set projection=Mollwei
 # 任何 PlotSpec 字段都能覆盖
 ncsight plot data.nc --set overlays.rivers=true --set mask_range=[15,30]
 ncsight options          # 列出全部可配置项
+```
+
+### 场景预设一键出图
+
+内置 6 套常用场景预设（`海温_全球_论文单栏`、`海温_Robinson_演示`、`距平图_居中于零`、`区域_西北太平洋`、`区域_抹掉陆地`、`论文_双栏_带等值线`）：
+
+- **GUI**：主窗口画布顶部「场景预设」栏选择后点「应用」即可一键切换（保留当前数据集与变量）；也可把当前参数「存为预设」供下次复用。
+- **CLI**：`--preset` 或 `--spec` 都支持直接按预设名加载（`--spec` 路径不存在时自动回退查找内置/用户预设）：
+
+```bash
+ncsight plot data.nc --preset 区域_西北太平洋 -o nw_pacific.png
+ncsight plot data.nc --spec "区域_西北太平洋.yaml" -o nw_pacific.png
+ncsight batch ./ncdata --preset 海温_Robinson_演示 -o ./figures
 ```
 
 ---
@@ -235,7 +251,7 @@ ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
 ## 功能一览
 
 ### 读数据
-- netCDF3/4（含 HDF5 容器）、GRIB、HDF4/5，远程 OPeNDAP URL 可直接打开
+- 主力支持 **netCDF3 / netCDF4（含 HDF5 容器）与远程 OPeNDAP URL** 直接打开；GRIB / HDF4 当前暂未内置读取依赖（`pyproject.toml` 未包含 `cfgrib` / `h5py` 等），请勿视为开箱能力
 - **显式处理 packed 数据**（`scale_factor` / `add_offset` / `_FillValue`）
 - 坐标轴与变量类型自动识别，单位/标准名/变量名三级容错
 - **变量树按可绘图类型分组**，过滤三档（可制图 / 地理 / 全部）
@@ -262,11 +278,8 @@ ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
 - 图幅预设按期刊要求：单栏 8.3 cm / 双栏 17.1 cm
 
 ### 分析（M3）
-- 掩膜：抹掉陆地、质量标记过滤、数值区间过滤、Shapefile 圈定研究区
-- 沿任意维度合成（mean/min/max/std/median）
-- 距平（相对气候态或自身时间平均）
-- U/V 矢量合成、高斯平滑、梯度强度（锋面检测）
-- 区域平均时间序列
+- **GUI / CLI 开箱可用**：掩膜（抹掉陆地、质量标记过滤、数值区间过滤、Shapefile 圈定研究区）、距平（GUI 分析菜单 / 快捷图型）、U/V 矢量合成（GUI 分析菜单 / 矢量图型）、区域平均时间序列
+- **Python Core API 可用（尚未在 GUI / CLI 开放独立菜单或子命令）**：沿任意维度合成（`Analyzer.composite`，mean/min/max/std/median）、高斯平滑（`smooth`）、梯度强度/锋面检测（`gradient_magnitude`）
 
 ### 导出
 - 图像：PNG / JPEG / TIFF / **PDF / SVG / EPS**（矢量，投稿用）
@@ -310,7 +323,7 @@ python -m pytest -q
 - OBPG 风格的**交错存储** `palette` 变量
 - 纬度递减（与真实 L3 产品一致）
 - 完整的 CF 属性
-- 以及 `tests/test_regressions.py` 中的 27 项 P0/P1 与 GUI 对话框回归测试（总计 279 项测试）
+- 以及 `tests/test_regressions.py` 中的 30 项 P0/P1、GUI 对话框与 Phase 1 端到端集成回归测试（当前全量 367 项测试）
 
 所以这几个最容易出错的点都被回归测试钉住了。
 
@@ -381,10 +394,15 @@ cd NCSight
 pip install -e ".[all]"      # 全套依赖（含界面、投影、分析）
 python -m pytest -q          # 测试不依赖任何真实数据文件
 ruff check ncsight tests scripts
+python scripts/release.py check
 ```
 
 提交信息建议用 [Conventional Commits](https://www.conventionalcommits.org/)
 （`feat:` / `fix:` / `refactor:` / `docs:` / `test:` / `release:`）。
+
+**engineering 项目入口**：开工前请依次阅读 [docs/README.md](docs/README.md)（入口规则与红线）、
+[CHANGELOG.md](CHANGELOG.md)（阶段范围冻结与验收）、`docs/activeContext.md`（当前上下文）
+与 `docs/`（相关规格）；过程产物统一放在 `.agent-runs/`，历史文档见 `docs/archive/`。
 
 CI 会在 Linux 与 Windows、Python 3.10 与 3.12 上跑测试，运行 `ruff check`，
 并通过 `minimal-deps` 任务验证最小核心依赖（无 GUI / 无 cartopy）可用：

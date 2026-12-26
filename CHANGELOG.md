@@ -16,8 +16,32 @@
 
 ## [Unreleased]
 
-### 计划中
-- （待补充）
+### 新增
+- Phase 1（方案 A）新增能力：
+
+  - **engineering 项目治理骨架**：新增 `docs/README.md`、`CHANGELOG.md`、`docs/` 与 `docs/phase1-sst-and-p0-fixes.md`，明确范围冻结、真相源、验证门与归档约定
+  - **场景预设全入口接入**：GUI 主窗口顶部新增「场景预设」一键切换栏（下拉 + 应用 + 存为预设，保留当前变量与切片）；CLI `plot` / `batch` / `animate` 支持 `--preset <名称>`，且 `--spec` 传入不存在的路径时自动回退到内置/用户预设名解析；内置 6 套预设清理硬编码 `SST [degree_C]` 标签，套用到任意变量不再污染色标标题
+  - **渲染诊断可见化**：`RenderResult` 新增 `warnings` 字段并在 GUI 顶部展示；`map_plot.py` 中原先静默吞掉的掩膜/底图/降级异常改为可读中文诊断提示
+  - **高质量默认成图能力**：`coarsen_nanmean()` `nanmean` 分块聚合降采样（稀疏云洞场有效像元覆盖率显著提升）、`OverlaySpec.resolution="auto"` 自适应海岸线精度并在离线高精度缺失时平滑降级告警、`fit_data=True` 强制按真实数据 1%~99% 拟合色标范围
+
+### 修复
+- `v0.7.4` 之后、Phase 1 之前的既有修复：
+  - 修复 `obpg_palette()` 对 C-order 交错存储调色板的解码（按相邻色差自动择优并处理末项 `[0,0,0]` 哨兵），同时阻止导出请求被预览渲染抢占
+  - 修复 Windows 非 ASCII 路径下 netCDF4 打开兼容，并补充对应 CLI/批量测试
+  - CI 加固：固定 `ruff` lint 规则、为 Linux Qt 安装 `libEGL`、`release check` 前抓取 tags 并支持 UTF-8
+- Phase 1（方案 A）核心修复：
+  - **SST 7 大视觉根因修复**：竖直色标标题沿纵轴旋转贴外侧排版（不再压住主图经度刻度或被右边界截断）与单位美化（`degree_C` → `°C`）；异常偏宽 `display_min/max` hint 守卫自动收敛到圆整稳健范围并写入 warning；海温 `cmap="auto"` 默认感知均匀 `thermal`（缺失时回退 `inferno`/`plasma`，保留 `embedded` 显式选择 OBPG 调色板）；人类可读圆整刻度与 `clean` 样式浅灰细边框；陆地 `#dfe3e8` 与缺测 `#f4f6f9` 清晰分层；PlateCarree 锁定等比例并输出带 `°E/°W/°N/°S` 的经纬度刻度
+  - **数据读取与坐标识别**：packed 变量 `valid_min/valid_max` 按 `scale_factor`/`add_offset` 正确解包；坐标识别优先 `standard_name`/`units`/`axis`，不再将投影米制 `x/y` 误判为经纬度、不将 `salt` 误判为垂向轴、不将无地理特征的普通 2D 数组误判为经纬场；`_index_range()` 越界改为显式 `ValueError` 不再静默回退全轴；`read_axis()` 用 `try/finally` 恢复 `auto_maskandscale`
+  - **时序分析**：`TimeSeries.clean()` 同步剔除 `NaT`，`SeriesBuilder.build()` 对混合无时间文件记录告警并跳过，避免 `NaT` 污染趋势/MK/Sen；`--point` 单点模式按点周边小窗口原始分辨率读取
+  - **批量与 CLI**：`--over-dim` 模板未含 `{index}`/`{dimval}` 时自动追加 `_{dim}_{dimval}` 并填入真实坐标值，重复输出路径自动追加序号防静默覆盖，`write_batch_report()` 自动创建父目录；CLI 统一捕获异常并返回清晰中文错误与非 0 退出码
+  - **GUI 高频交互**：修复 `DataPanel` 切换变量不重建维度切片控件并清理不兼容 `spec.select`、非法 bbox 给出内联提示；修复 `ScalePanel`「贴合数据 1%~99%」按钮失效并回显实际解析色表名与有效范围；修复工具栏末两个按钮文字溢出（短文案 + `checkable` 同步）；无数据/无图时禁用导出/分析/保存等动作；修复 `_bump_font` 连续调号失效、`SourcePanel` 未选中误清空全部与变量树行高裁切；新增全局拖拽打开 `.nc`/文件夹与最近文件子菜单；修复 `theme.py` 复选框选中无勾号与浅灰面板白底补丁
+  - **工程与发布门禁加固**：`scripts/build_exe.py` 每次自检使用独立临时报告并校验修改时间/退出码/FAIL 项，失败返回非 0，去除本机路径硬编码并支持 `--sample` 与现场生成迷你测试 nc；`scripts/release.py` 的 `bump --commit` 仅暂存受控发布文件（禁止 `git add -A`），`check` 增加未发布提交登记漂移与 `pyproject.toml` 阶段分类器一致性校验
+
+### 文档与工程
+- 刷新 `docs/images/map-sst.png` 与 `docs/images/gui-main.png` 为基于真实 VIIRS SST 数据的最新默认成图与三栏中文界面截图
+- 修正 `README.md`、`docs/使用说明.md`、`docs/时序分析使用指南.md` 中数据格式支持、GUI/CLI 与 Python Core API 能力边界、预设用法、批量报告与 `--over-dim` 说明、时序导出与 `neff`/名义 p 值口径等图文不符与过度承诺
+- 将旧版 Gemini 生成文档归档至 `docs/archive/` 并标注历史快照说明；补齐 `pyproject.toml` 的 `Production/Stable` 分类器
+- 新增 `tests/test_release_and_build.py`、`tests/test_sst_rendering.py`、`tests/test_p0_data_cli.py`、`tests/test_gui_p0.py` 及 T5 端到端集成测试，全量测试规模达 367 项
 
 ---
 

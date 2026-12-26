@@ -415,3 +415,32 @@ class TestAdvisorFixes:
         fd = subset_bbox(source.read_field("sst"), bbox)
         masked = _mask.quality_mask(fd, "qual_sst", "0:0", source=source, bbox=bbox)
         assert 0 < masked.valid_count < fd.valid_count
+
+
+class TestPhase1Integration:
+    """Phase 1 端到端轻量集成测试：预设解析 → 真实渲染链路 → 诊断输出。"""
+
+    def test_区域预设名经resolve_preset_spec渲染成功(self, source):
+        from ncsight.presets import resolve_preset_spec
+        spec = resolve_preset_spec("区域_西北太平洋.yaml")
+        spec.variable = "sst"
+        res = render(spec, source)
+        try:
+            assert res.mappable is not None
+            assert res.data is not None
+            assert isinstance(res.warnings, list)
+            assert res.spec.bbox == [100.0, 170.0, -5.0, 45.0]
+        finally:
+            plt.close(res.fig)
+
+    def test_默认SST渲染输出warnings列表并收敛异常range(self, source):
+        spec = PlotSpec(variable="sst", kind="map")
+        res = render(spec, source)
+        try:
+            assert res.mappable is not None
+            assert isinstance(res.warnings, list)
+            assert any("收敛" in w for w in res.warnings), res.warnings
+            assert float(res.mappable.norm.vmax) < 45.0
+            assert float(res.mappable.norm.vmin) > -2.0
+        finally:
+            plt.close(res.fig)
