@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import glob
 import os
-import numpy as np
+import time
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
+
+import numpy as np
 
 from .plot.base import PlotSpec, render
 from .reader import NcSource
@@ -48,6 +51,8 @@ class BatchItem:
 @dataclass
 class BatchResult:
     items: List[BatchItem] = field(default_factory=list)
+    cancelled: bool = False
+    skipped_existing: int = 0
 
     @property
     def n_ok(self) -> int:
@@ -60,6 +65,10 @@ class BatchResult:
     def summary(self) -> str:
         lines = ["批量完成：成功 %d / 失败 %d / 共 %d"
                  % (self.n_ok, self.n_fail, len(self.items))]
+        if self.skipped_existing:
+            lines.append("已存在跳过 %d 个输出" % self.skipped_existing)
+        if self.cancelled:
+            lines.append("任务已被取消（未开始的项目未执行）")
         for it in self.items:
             flag = "OK  " if it.ok else "FAIL"
             lines.append("  [%s] %s -> %s%s"
@@ -114,13 +123,49 @@ def _format_dimval(values, index: int) -> str:
         return str(index)
 
 
+def _render_batch_task(task: Dict[str, object]) -> Dict[str, object]:
+    """
+    子进程批量出图 worker（模块顶层，Windows spawn 可 pickle）。
+    强制使用 Agg 离屏后端，避免无显示环境下导入交互后端。
+    """
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    from .plot.base import render as _render
+    from .export import save_figure as _save
+
+    path = str(task["path"])
+    out_path = str(task["out_path"])
+    fmt = str(task.get("fmt") or "png")
+    dpi = int(task.get("dpi") or 300)
+    spec = task["spec"]
+    t0 = time.time()
+    res = None
+    try:
+        with NcSource(path) as src:
+            res = _render(spec, src)
+            _save(res.fig, out_path, fmt=fmt, dpi=dpi)
+        return {"ok": True, "error": "", "elapsed": time.time() - t0}
+    except Exception as exc:                            # noqa: BLE001
+        return {"ok": False,
+                "error": "%s: %s" % (type(exc).__name__, exc),
+                "elapsed": time.time() - t0}
+    finally:
+        if res is not None:
+            try:
+                plt.close(res.fig)
+            except Exception:                           # noqa: BLE001
+                pass
+
+
 def batch_run(paths: Sequence[str], spec_template: PlotSpec,
               out_dir: str, pattern: str = "{stem}_{var}_{index}",
               fmt: str = "png", dpi: int = 300,
               over_variables: Optional[Sequence[str]] = None,
               over_dim: Optional[str] = None,
               progress: Optional[Callable[[int, int, str], None]] = None,
-              stop_flag: Optional[Callable[[], bool]] = None) -> BatchResult:
+              stop_flag: Optional[Callable[[], bool]] = None,
+              workers: int = 1, skip_existing: bool = False) -> BatchResult:
     """
     执行批量出图。
 
@@ -133,9 +178,12 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
     fmt              输出格式
     over_variables   若给定，则对每个变量各出一张图
     over_dim         若给定，则沿该维度逐索引各出一张图
+    workers          并行进程数（>1 使用 ProcessPoolExecutor 多进程）
+    skip_existing    目标文件已存在且非空时直接跳过并计数
     """
     os.makedirs(out_dir, exist_ok=True)
     result = BatchResult()
+    open_error_items: List[BatchItem] = []
 
     # 先展开成任务清单，好让进度条有确切总数
     tasks: List[tuple] = []
@@ -159,8 +207,10 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
                         dimval = _format_dimval(axis_vals, i) if over_dim else str(i)
                         tasks.append((path, var, i, n, dimval))
         except Exception as exc:                        # noqa: BLE001
-            result.items.append(BatchItem(source_path=path, spec=spec_template,
-                                          error="打开失败：%s" % exc))
+            # 预扫描阶段打开失败的文件必须保留到最终结果，不能被有序结果覆盖
+            open_error_items.append(BatchItem(
+                source_path=path, spec=spec_template,
+                error="打开失败：%s" % exc))
 
     # 当沿维度批量且模板没有区分字段时，自动追加 _{dim}_{dimval} 防止静默覆盖
     effective_pattern = pattern
@@ -184,35 +234,119 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
         planned.append((task, out_path))
 
     total = len(planned)
-    for k, (task, out_path) in enumerate(planned):
-        if stop_flag is not None and stop_flag():
-            break
-        path, var, index, n, dimval = task
+    ordered: List[Optional[BatchItem]] = [None] * total
+    processed = 0
 
+    def _new_item(task, out_path: str) -> BatchItem:
+        path, var, index, n, dimval = task
         item = BatchItem(source_path=path, out_path=out_path,
                          spec=spec_template.clone())
-        import time
-        t0 = time.time()
-        try:
-            spec = item.spec
-            spec.variable = var
-            spec.outfile = out_path
-            if over_dim:
-                spec.select = dict(spec.select)
-                spec.select[over_dim] = index
-            with NcSource(path) as src:
-                res = render(spec, src)
-                save_figure(res.fig, out_path, fmt=fmt, dpi=dpi)
-                import matplotlib.pyplot as plt
-                plt.close(res.fig)
-            item.ok = True
-        except Exception as exc:                        # noqa: BLE001
-            item.error = "%s: %s" % (type(exc).__name__, exc)
-        item.elapsed = time.time() - t0
-        result.items.append(item)
-        if progress:
-            progress(k + 1, total, os.path.basename(out_path))
+        item.spec.variable = var
+        item.spec.outfile = out_path
+        if over_dim:
+            item.spec.select = dict(item.spec.select)
+            item.spec.select[over_dim] = index
+        return item
 
+    pending_idx: List[int] = []
+    for k, (task, out_path) in enumerate(planned):
+        if stop_flag is not None and stop_flag():
+            result.cancelled = True
+            break
+        if skip_existing and os.path.isfile(out_path) \
+                and os.path.getsize(out_path) > 0:
+            item = _new_item(task, out_path)
+            item.ok = True
+            ordered[k] = item
+            result.skipped_existing += 1
+            processed += 1
+            if progress:
+                progress(processed, total, os.path.basename(out_path))
+            continue
+        pending_idx.append(k)
+
+    use_pool = (int(workers or 1) > 1 and len(pending_idx) >= 2)
+    if not result.cancelled and pending_idx and not use_pool:
+        import matplotlib.pyplot as plt
+        for k in pending_idx:
+            if stop_flag is not None and stop_flag():
+                result.cancelled = True
+                break
+            task, out_path = planned[k]
+            item = _new_item(task, out_path)
+            t0 = time.time()
+            res = None
+            try:
+                with NcSource(item.source_path) as src:
+                    res = render(item.spec, src)
+                    save_figure(res.fig, out_path, fmt=fmt, dpi=dpi)
+                item.ok = True
+            except Exception as exc:                    # noqa: BLE001
+                item.error = "%s: %s" % (type(exc).__name__, exc)
+            finally:
+                if res is not None:
+                    try:
+                        plt.close(res.fig)
+                    except Exception:                   # noqa: BLE001
+                        pass
+            item.elapsed = time.time() - t0
+            ordered[k] = item
+            processed += 1
+            if progress:
+                progress(processed, total, os.path.basename(out_path))
+
+    elif not result.cancelled and pending_idx and use_pool:
+        max_workers = min(int(workers), os.cpu_count() or 1)
+        executor = ProcessPoolExecutor(max_workers=max_workers)
+        futs: Dict[object, tuple] = {}
+        try:
+            for k in pending_idx:
+                if stop_flag is not None and stop_flag():
+                    result.cancelled = True
+                    break
+                task, out_path = planned[k]
+                item = _new_item(task, out_path)
+                fut = executor.submit(_render_batch_task, {
+                    "path": item.source_path,
+                    "spec": item.spec,
+                    "out_path": out_path,
+                    "fmt": fmt,
+                    "dpi": dpi,
+                })
+                futs[fut] = (k, item, out_path, time.time())
+
+            while futs and not result.cancelled:
+                if stop_flag is not None and stop_flag():
+                    result.cancelled = True
+                    break
+                done, _ = wait(set(futs.keys()), timeout=0.1,
+                               return_when=FIRST_COMPLETED)
+                for fut in done:
+                    k, item, out_path, t0 = futs.pop(fut)
+                    try:
+                        out = fut.result()
+                    except Exception as exc:            # noqa: BLE001
+                        out = {"ok": False,
+                               "error": "%s: %s" % (type(exc).__name__, exc)}
+                    item.ok = bool(out.get("ok"))
+                    item.error = str(out.get("error") or "")
+                    item.elapsed = float(out.get("elapsed")
+                                         if out.get("elapsed") is not None
+                                         else time.time() - t0)
+                    ordered[k] = item
+                    processed += 1
+                    if progress:
+                        progress(processed, total, os.path.basename(out_path))
+        finally:
+            if result.cancelled:
+                for fut in list(futs.keys()):
+                    fut.cancel()
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=True)
+
+    result.items = open_error_items + [it for it in ordered if it is not None]
     return result
 
 

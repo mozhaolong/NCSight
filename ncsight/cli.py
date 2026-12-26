@@ -30,6 +30,8 @@ import os
 import sys
 from typing import Any, List, Optional
 
+import numpy as np
+
 from .version import (APP_NAME, APP_NAME_CN, version_info)
 from .core.reader import NcSource, NcSourceError
 from .core.plot.base import PlotSpec, render, PLOT_KINDS, PROJECTIONS
@@ -290,7 +292,9 @@ def cmd_animate(args) -> int:
                 sys.stdout.flush()
 
             path = animate(spec, src, dim=dim, out_path=args.out or "animation.mp4",
-                           fps=args.fps, step=args.step, progress=_progress)
+                           fps=args.fps, start=getattr(args, "start", 0) or 0,
+                           stop=getattr(args, "stop", None),
+                           step=args.step, progress=_progress)
             print("\n已输出：%s" % path)
         return 0
     except Exception as exc:                            # noqa: BLE001
@@ -322,7 +326,9 @@ def cmd_batch(args) -> int:
         result = batch_run(paths, spec, out_dir=args.out, pattern=args.pattern,
                            fmt=args.format, dpi=args.dpi,
                            over_variables=over_vars, over_dim=args.over_dim,
-                           progress=_progress)
+                           progress=_progress,
+                           workers=int(getattr(args, "workers", 1) or 1),
+                           skip_existing=bool(getattr(args, "skip_existing", False)))
         print("\n" + result.summary())
         if args.report:
             write_batch_report(result, args.report)
@@ -367,7 +373,22 @@ def cmd_timeseries(args) -> int:
             title=args.title or None,
         )
         try:
-            res = render(spec, paths)
+            builder = SeriesBuilder(
+                paths,
+                variable=args.variable or "",
+                region=list(args.bbox) if args.bbox else None,
+                point=tuple(args.point) if args.point else None,
+                stat=args.stat,
+                quality_var=getattr(args, "quality_var", None),
+                quality_accept=getattr(args, "quality_accept", "0:2") or "0:2",
+                min_valid_fraction=float(getattr(args, "min_valid_fraction", 0.0) or 0.0),
+                workers=int(getattr(args, "workers", 1) or 1),
+                cache_path=getattr(args, "cache", None),
+                max_cells=int(spec.max_cells or 400_000),
+            )
+            ts = builder.build()
+            ts.meta["builder_warnings"] = list(builder.warnings)
+            res = render(spec, ts)
         except Exception as exc:                        # noqa: BLE001
             print("错误：时序计算失败：%s" % _err_text(exc), file=sys.stderr)
             return 1
@@ -375,20 +396,177 @@ def cmd_timeseries(args) -> int:
         out = res.save(args.out)
         print("已输出：%s" % out)
 
-        ts = res.series
         if ts is not None:
             print("")
             print("序列：%s" % ts.caption())
             print("  文件 %d 个（成功 %d），时间轴来源：%s"
                   % (ts.meta.get("n_files", 0), ts.meta.get("n_ok", 0),
                      ts.time_source))
+            if ts.meta.get("skipped_low_coverage"):
+                print("  ⚠ 有效像元覆盖率不足被跳过：%d 个时次"
+                      % ts.meta.get("skipped_low_coverage"))
             for w in (ts.meta.get("builder_warnings") or []):
                 print("  ⚠ %s" % w)
+
+            from .core.export import export_indicators_report, export_series_csv
+            csv_path = getattr(args, "out_csv", None)
+            if csv_path:
+                p_csv = export_series_csv(ts, csv_path)
+                print("时序 CSV 已导出：%s" % p_csv)
+            report_path = getattr(args, "out_report", None)
+            if report_path:
+                p_rep = export_indicators_report(
+                    ts, res.indicators or [], report_path)
+                print("完整指标报告已导出：%s" % p_rep)
+
         for r in (res.indicators or []):
             if r.annotation:
                 print("  %-16s %s" % (indicator_title(r.key), r.annotation))
-            for k, v in (r.table or [])[:3]:
+            for k, v in (r.table or []):
                 print("      %-14s %s" % (k, v))
+        return 0
+    except Exception as exc:                            # noqa: BLE001
+        print("错误：%s" % _err_text(exc), file=sys.stderr)
+        return 2
+
+
+def _field_adapter(fd):
+    """把已合成好的 FieldData 适配成 render() 需要的极简数据源。"""
+    from types import SimpleNamespace
+
+    class _FieldAdapter:
+        def __init__(self, field):
+            self.fd = field
+            self.variables = {}
+            self.axes = {}
+            self.ds = SimpleNamespace(variables={})
+
+        def plan_read_window(self, *a, **kw):
+            return None
+
+        def read_field(self, name, select=None, window=None):
+            return self.fd
+
+        def read_axis(self, name):
+            return None
+
+    return _FieldAdapter(fd)
+
+
+def _render_composite_field(field, base_spec, out_path: str, dpi: int = 150,
+                            title: Optional[str] = None,
+                            is_count: bool = False) -> str:
+    """渲染一个合成后的二维场并保存到文件。"""
+    import matplotlib.pyplot as plt
+    from .core.export import save_figure
+
+    sp = base_spec.clone()
+    sp.kind = "map"
+    sp.variable = field.name
+    sp.quality_var = None          # 合成阶段已经应用过质量过滤，避免重复读源
+    count_like = (bool(is_count)
+                  or str(getattr(field, "units", "") or "") == "次"
+                  or str(getattr(field, "name", "") or "").endswith("_count"))
+    if count_like:
+        # 观测次数是顺序计数场，必须重置物理量色标约束与标签，避免被压成一条线
+        sp.vmin = None
+        sp.vmax = None
+        sp.center_zero = False
+        sp.log = False
+        sp.colorbar_label = None
+        sp.cmap = "viridis"
+    if title is not None:
+        sp.title = title
+    res = render(sp, _field_adapter(field))
+    try:
+        return save_figure(res.fig, out_path, dpi=dpi)
+    finally:
+        try:
+            plt.close(res.fig)
+        except Exception:                               # noqa: BLE001
+            pass
+
+
+def cmd_composite(args) -> int:
+    """多文件空间合成去云地图。"""
+    try:
+        from .core.composite import (COMPOSITE_STATS, group_paths_by_period,
+                                     spatial_composite)
+        from .core.export import export_grid_npz
+        from .core.series import SeriesBuilder
+
+        spec = _load_spec(args)
+        raw_paths = list(args.inputs or [])
+        paths = SeriesBuilder.expand(raw_paths)
+        if not paths:
+            print("错误：没有找到任何数据文件", file=sys.stderr)
+            return 2
+
+        var = spec.variable or ""
+        stat = str(getattr(args, "stat", None) or "mean").lower()
+        if stat not in COMPOSITE_STATS:
+            print("错误：未知的合成统计方式：%s" % stat, file=sys.stderr)
+            return 2
+        period = str(getattr(args, "period", None) or "all").lower()
+        bbox = getattr(args, "bbox", None) or spec.bbox
+        qvar = getattr(args, "quality_var", None) or spec.quality_var
+        qaccept = getattr(args, "quality_accept", None) or spec.quality_accept or "0:2"
+        out_img = getattr(args, "out", None) or spec.outfile
+        out_npz = getattr(args, "out_npz", None)
+        out_count = getattr(args, "out_count", None)
+        dpi = int(getattr(args, "dpi", None) or spec.dpi or 150)
+        if not (out_img or out_npz or out_count):
+            out_img = "composite.png"
+
+        groups = group_paths_by_period(paths, period)
+        multi = len(groups) > 1
+
+        def _suffix(path: Optional[str], idx: int) -> Optional[str]:
+            if not path:
+                return None
+            if not multi:
+                return path
+            stem, ext = os.path.splitext(path)
+            return "%s_%02d%s" % (stem, idx + 1, ext)
+
+        for gi, (label, gpaths) in enumerate(groups):
+            selected = dict(spec.select or {})
+            res = spatial_composite(
+                gpaths, variable=var, stat=stat, bbox=bbox,
+                select=selected, quality_var=qvar, quality_accept=qaccept,
+                max_cells=int(spec.max_cells or 0),
+                progress=None,
+            )
+            cov = 0.0
+            arr = res.field.values
+            if arr.size:
+                cov = 100.0 * float(np.count_nonzero(
+                    np.isfinite(arr))) / float(arr.size)
+            print("合成时段：%s" % (res.period_label or label))
+            print("  文件 %d 个（成功 %d，跳过 %d），统计=%s，有效格点覆盖率 %.2f%%"
+                  % (res.n_files, res.n_ok, len(res.skipped), res.stat, cov))
+            for path, reason in res.skipped[:5]:
+                print("  ⚠ 跳过 %s：%s" % (os.path.basename(path), reason))
+            for w in res.warnings[:5]:
+                print("  ⚠ %s" % w)
+
+            img_path = _suffix(out_img, gi)
+            if img_path:
+                saved = _render_composite_field(
+                    res.field, spec, img_path, dpi=dpi,
+                    is_count=(stat == "count"))
+                print("已输出：%s" % saved)
+            npz_path = _suffix(out_npz, gi)
+            if npz_path:
+                saved_npz = export_grid_npz(res.field, npz_path)
+                print("合成场 NPZ 已导出：%s" % saved_npz)
+            cnt_path = _suffix(out_count, gi)
+            if cnt_path:
+                title = (spec.title + " · 有效观测次数") if spec.title else "有效观测次数"
+                saved_cnt = _render_composite_field(
+                    res.valid_count, spec, cnt_path, dpi=dpi, title=title,
+                    is_count=True)
+                print("有效观测次数图已输出：%s" % saved_cnt)
         return 0
     except Exception as exc:                            # noqa: BLE001
         print("错误：%s" % _err_text(exc), file=sys.stderr)
@@ -530,6 +708,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-o", "--out", default="animation.mp4")
     s.add_argument("--fps", type=int, default=8)
     s.add_argument("--step", type=int, default=1)
+    s.add_argument("--start", type=int, default=0, help="起始帧索引（默认 0）")
+    s.add_argument("--stop", type=int, default=None, help="结束帧索引（不含）")
     s.add_argument("--spec")
     s.add_argument("--set", action="append", metavar="K=V")
     _add_common_plot_args(s)
@@ -548,6 +728,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--include", action="append", help="额外的文件名通配符")
     s.add_argument("--no-recursive", action="store_true", help="不递归子目录")
     s.add_argument("--report", help="把结果写成报告文件")
+    s.add_argument("--workers", type=int, default=1, help="并行出图进程数（默认 1）")
+    s.add_argument("--skip-existing", action="store_true",
+                   help="目标图片已存在且非空时跳过，便于断点续跑")
     s.add_argument("-v", "--variable")
     s.add_argument("--spec")
     s.add_argument("--set", action="append", metavar="K=V")
@@ -574,7 +757,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_ts.add_argument("--preset", default="double", help="图幅预设")
     p_ts.add_argument("--dpi", type=int, default=150)
     p_ts.add_argument("--title", default="")
+    p_ts.add_argument("--quality-var", dest="quality_var",
+                      help="质量标记变量名（如 qual_sst）")
+    p_ts.add_argument("--quality-accept", dest="quality_accept", default="0:2",
+                      help="接受的质量等级，如 0:2 或 0,1,2")
+    p_ts.add_argument("--min-valid-fraction", dest="min_valid_fraction",
+                      type=float, default=0.0,
+                      help="有效像元占比低于该阈值的时次跳过（0~1）")
+    p_ts.add_argument("--workers", type=int, default=1,
+                      help="并行进程数（>1 且文件数 ≥4 时启用多进程）")
+    p_ts.add_argument("--cache", default=None,
+                      help="JSONL 断点续跑缓存文件路径")
+    p_ts.add_argument("--out-csv", dest="out_csv", default=None,
+                      help="导出 time,value,valid_fraction 三列 CSV")
+    p_ts.add_argument("--out-report", dest="out_report", default=None,
+                      help="导出完整指标报告（.csv / .json / .md）")
     p_ts.set_defaults(func=cmd_timeseries)
+
+    # composite：多文件空间合成去云地图
+    p_comp = sub.add_parser("composite",
+                            help="多文件空间合成去云地图（8日/月/全部）")
+    p_comp.add_argument("inputs", nargs="+",
+                        help="nc 文件、通配符或文件夹（可多个）")
+    p_comp.add_argument("-v", "--var", dest="variable", default="",
+                        help="变量名（默认自动选主轴变量）")
+    p_comp.add_argument("--stat", choices=list(("mean", "median", "min", "max",
+                                                "std", "count")),
+                        default="mean", help="空间合成统计方式（默认 mean）")
+    p_comp.add_argument("--period", choices=["all", "8d", "monthly"],
+                        default="all", help="时间分组：all / 8d / monthly")
+    p_comp.add_argument("--bbox", nargs=4, type=float,
+                        metavar=("LON0", "LON1", "LAT0", "LAT1"),
+                        help="区域范围")
+    p_comp.add_argument("--quality-var", dest="quality_var",
+                        help="质量标记变量名（如 qual_sst）")
+    p_comp.add_argument("--quality-accept", dest="quality_accept", default=None,
+                        help="接受的质量等级，如 0:1")
+    p_comp.add_argument("--spec", help="从 YAML 配置加载绘图/合成参数")
+    p_comp.add_argument("--preset", help="图幅预设或场景预设名")
+    p_comp.add_argument("-o", "--out", help="合成场地图输出路径")
+    p_comp.add_argument("--out-npz", dest="out_npz",
+                        help="合成场 NPZ 输出路径")
+    p_comp.add_argument("--out-count", dest="out_count",
+                        help="有效观测天数图输出路径")
+    p_comp.add_argument("--dpi", type=int, default=150)
+    p_comp.add_argument("--set", action="append", metavar="K=V",
+                        help="覆盖任意 PlotSpec 字段，可重复使用")
+    p_comp.set_defaults(func=cmd_composite)
 
     s = sub.add_parser("export", help="导出数据为 CSV / NPZ / 文本")
     s.add_argument("dataset")
