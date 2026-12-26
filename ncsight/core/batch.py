@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import glob
 import os
+import numpy as np
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
 
@@ -83,7 +84,8 @@ def _render_name(template: str, **kw) -> str:
     safe = {k: _sanitize(str(v)) for k, v in kw.items()}
     try:
         return template.format(**safe)
-    except (KeyError, IndexError):
+    except (KeyError, IndexError, ValueError):
+        # 未知占位符或非法花括号模板：保留原样，避免整批任务在 try 外崩溃
         return template
 
 
@@ -91,6 +93,25 @@ def _sanitize(text: str) -> str:
     for ch in '<>:"/\\|?*':
         text = text.replace(ch, "_")
     return text.strip()
+
+
+def _format_dimval(values, index: int) -> str:
+    """把维度坐标值格式化成文件名安全字符串；读不到坐标时回退为序号。"""
+    if values is None:
+        return str(index)
+    try:
+        arr = list(values) if not hasattr(values, "__len__") else values
+        if len(arr) <= index:
+            return str(index)
+        v = arr[index]
+        f = float(v)
+        if not np.isfinite(f):
+            return str(index)
+        if f == int(f) and abs(f) < 1e12:
+            return str(int(f))
+        return ("%.6g" % f)
+    except Exception:                                   # noqa: BLE001
+        return str(index)
 
 
 def batch_run(paths: Sequence[str], spec_template: PlotSpec,
@@ -125,25 +146,48 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
                 variables = list(over_variables) if over_variables else \
                     [spec_template.variable or (_primary.name if _primary else "")]
                 for var in variables:
+                    n = 1
+                    axis_vals = None
                     if over_dim and var in src.variables \
                             and over_dim in src.variables[var].dims:
                         n = src.variables[var].shape[list(src.variables[var].dims).index(over_dim)]
-                    else:
-                        n = 1
+                        try:
+                            axis_vals = src.read_axis(over_dim)
+                        except Exception:               # noqa: BLE001
+                            axis_vals = None
                     for i in range(n):
-                        tasks.append((path, var, i, n))
+                        dimval = _format_dimval(axis_vals, i) if over_dim else str(i)
+                        tasks.append((path, var, i, n, dimval))
         except Exception as exc:                        # noqa: BLE001
             result.items.append(BatchItem(source_path=path, spec=spec_template,
                                           error="打开失败：%s" % exc))
 
-    total = len(tasks)
-    for k, (path, var, index, n) in enumerate(tasks):
+    # 当沿维度批量且模板没有区分字段时，自动追加 _{dim}_{dimval} 防止静默覆盖
+    effective_pattern = pattern
+    if over_dim and "{index}" not in pattern and "{dimval}" not in pattern:
+        effective_pattern = pattern + "_{dim}_{dimval}"
+
+    planned: List[tuple] = []
+    used_paths = set()
+    for task in tasks:
+        path, var, index, n, dimval = task
+        stem = os.path.splitext(os.path.basename(path))[0]
+        name = _render_name(effective_pattern, stem=stem, var=var, index=index,
+                            dim=over_dim or "", dimval=dimval)
+        out_path = os.path.join(out_dir, "%s.%s" % (name, fmt))
+        # 检测重复输出路径，自动追加 _001/_002… 避免后写覆盖先写
+        suffix = 0
+        while os.path.normcase(os.path.abspath(out_path)) in used_paths:
+            suffix += 1
+            out_path = os.path.join(out_dir, "%s_%03d.%s" % (name, suffix, fmt))
+        used_paths.add(os.path.normcase(os.path.abspath(out_path)))
+        planned.append((task, out_path))
+
+    total = len(planned)
+    for k, (task, out_path) in enumerate(planned):
         if stop_flag is not None and stop_flag():
             break
-        stem = os.path.splitext(os.path.basename(path))[0]
-        name = _render_name(pattern, stem=stem, var=var, index=index,
-                            dim=over_dim or "", dimval=index)
-        out_path = os.path.join(out_dir, "%s.%s" % (name, fmt))
+        path, var, index, n, dimval = task
 
         item = BatchItem(source_path=path, out_path=out_path,
                          spec=spec_template.clone())
@@ -174,6 +218,9 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
 
 def write_batch_report(result: BatchResult, path: str) -> str:
     """把批量结果写成报告（成功/失败/耗时）。"""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(result.summary())
         fh.write("\n\n")

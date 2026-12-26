@@ -61,6 +61,13 @@ def _parse_value(text: str) -> Any:
     return text
 
 
+def _err_text(exc: Exception) -> str:
+    """把异常转成面向用户的中文错误信息（KeyError 去掉多余引号）。"""
+    if isinstance(exc, KeyError) and exc.args:
+        return str(exc.args[0])
+    return str(exc) or type(exc).__name__
+
+
 def _apply_sets(spec: PlotSpec, pairs: Optional[List[str]]) -> PlotSpec:
     """应用 --set key=value（支持点号路径，如 overlays.coastline=false）。"""
     for item in pairs or []:
@@ -96,7 +103,8 @@ def _add_common_plot_args(s: argparse.ArgumentParser) -> None:
     s.add_argument("--kind", help="图型：map/vector/line/hovmoller/section/zonal")
     s.add_argument("--bbox", nargs=4, type=float, metavar=("LON0", "LON1", "LAT0", "LAT1"),
                    help="区域范围")
-    s.add_argument("--preset", help="图幅预设：single/double/square/slide/a4_land")
+    s.add_argument("--preset",
+                   help="图幅预设（single/double/square/slide/a4_land）或 ncsight.presets 中的场景预设名")
     s.add_argument("--vmin", type=float, help="色标下限")
     s.add_argument("--vmax", type=float, help="色标上限")
     s.add_argument("--nbins", type=int, help="色阶数")
@@ -115,7 +123,6 @@ _COMMON_MAP = [
     ("cmap", "cmap", None),
     ("kind", "kind", None),
     ("bbox", "bbox", None),
-    ("preset", "preset", None),
     ("vmin", "vmin", None),
     ("vmax", "vmax", None),
     ("nbins", "nbins", None),
@@ -147,7 +154,38 @@ def _apply_common(spec: PlotSpec, args) -> PlotSpec:
 
 
 def _load_spec(args) -> PlotSpec:
-    spec = PlotSpec.load(args.spec) if getattr(args, "spec", None) else PlotSpec()
+    from .presets import preset_path, resolve_preset_spec
+    from .style import FIGURE_PRESETS
+
+    spec_arg = getattr(args, "spec", None)
+    preset_arg = getattr(args, "preset", None)
+    spec = None
+    if spec_arg:
+        # 本地路径优先；不存在时回退到 ncsight.presets 按预设名查找
+        if os.path.isfile(spec_arg):
+            spec = PlotSpec.load(spec_arg)
+        else:
+            spec = resolve_preset_spec(spec_arg)
+
+    layout_preset = None
+    if preset_arg:
+        is_named = (preset_path(preset_arg) is not None
+                    or preset_path(preset_arg + ".yaml") is not None
+                    or preset_path(preset_arg + ".yml") is not None)
+        if is_named:
+            if spec is None:
+                spec = resolve_preset_spec(preset_arg)
+        elif preset_arg in FIGURE_PRESETS:
+            layout_preset = preset_arg
+        else:
+            raise ValueError(
+                "未知的预设：%s（可用图幅预设：%s；场景预设见 ncsight.presets）"
+                % (preset_arg, ", ".join(sorted(FIGURE_PRESETS))))
+    if spec is None:
+        spec = PlotSpec()
+    if layout_preset:
+        spec.preset = layout_preset
+
     spec = _apply_common(spec, args)
     if getattr(args, "variable", None):
         spec.variable = args.variable
@@ -182,8 +220,8 @@ def cmd_info(args) -> int:
 
 
 def cmd_plot(args) -> int:
-    spec = _load_spec(args)
     try:
+        spec = _load_spec(args)
         with NcSource(args.dataset) as src:
             if not spec.variable:
                 primary = src.primary_field()
@@ -202,8 +240,8 @@ def cmd_plot(args) -> int:
                 sp = spec.save(args.save_spec)
                 print("绘图配置已保存：%s" % sp)
         return 0
-    except (NcSourceError, ValueError) as exc:
-        print("错误：%s" % exc, file=sys.stderr)
+    except Exception as exc:                            # noqa: BLE001
+        print("错误：%s" % _err_text(exc), file=sys.stderr)
         return 2
 
 
@@ -227,9 +265,9 @@ def cmd_spec(args) -> int:
 
 
 def cmd_animate(args) -> int:
-    from .core.animate import animate, ffmpeg_available, animatable_dims
-    spec = _load_spec(args)
     try:
+        from .core.animate import animate, ffmpeg_available, animatable_dims
+        spec = _load_spec(args)
         with NcSource(args.dataset) as src:
             if not spec.variable:
                 cands = [v for v in src.plottable() if v.ndim >= 3]
@@ -255,106 +293,112 @@ def cmd_animate(args) -> int:
                            fps=args.fps, step=args.step, progress=_progress)
             print("\n已输出：%s" % path)
         return 0
-    except (NcSourceError, ValueError, RuntimeError) as exc:
-        print("\n错误：%s" % exc, file=sys.stderr)
+    except Exception as exc:                            # noqa: BLE001
+        print("\n错误：%s" % _err_text(exc), file=sys.stderr)
         return 2
 
 
 def cmd_batch(args) -> int:
-    from .core.batch import batch_run, find_datasets, write_batch_report
-    spec = _load_spec(args)
+    try:
+        from .core.batch import batch_run, find_datasets, write_batch_report
+        spec = _load_spec(args)
 
-    if os.path.isfile(args.input):
-        paths = [args.input]
-    else:
-        paths = find_datasets(args.input, patterns=args.include,
-                             recursive=not args.no_recursive)
-    if not paths:
-        print("错误：在 %s 里没有找到数据文件" % args.input, file=sys.stderr)
+        if os.path.isfile(args.input):
+            paths = [args.input]
+        else:
+            paths = find_datasets(args.input, patterns=args.include,
+                                 recursive=not args.no_recursive)
+        if not paths:
+            print("错误：在 %s 里没有找到数据文件" % args.input, file=sys.stderr)
+            return 2
+        print("找到 %d 个数据集" % len(paths))
+
+        over_vars = args.variables.split(",") if args.variables else None
+
+        def _progress(done, total, name):
+            sys.stdout.write("\r  出图 %d/%d  %-40s" % (done, total, name[:40]))
+            sys.stdout.flush()
+
+        result = batch_run(paths, spec, out_dir=args.out, pattern=args.pattern,
+                           fmt=args.format, dpi=args.dpi,
+                           over_variables=over_vars, over_dim=args.over_dim,
+                           progress=_progress)
+        print("\n" + result.summary())
+        if args.report:
+            write_batch_report(result, args.report)
+            print("报告已写入：%s" % args.report)
+        return 0 if result.n_fail == 0 else 1
+    except Exception as exc:                            # noqa: BLE001
+        print("错误：%s" % _err_text(exc), file=sys.stderr)
         return 2
-    print("找到 %d 个数据集" % len(paths))
-
-    over_vars = args.variables.split(",") if args.variables else None
-    total_done = [0]
-
-    def _progress(done, total, name):
-        total_done[0] = done
-        sys.stdout.write("\r  出图 %d/%d  %-40s" % (done, total, name[:40]))
-        sys.stdout.flush()
-
-    result = batch_run(paths, spec, out_dir=args.out, pattern=args.pattern,
-                       fmt=args.format, dpi=args.dpi,
-                       over_variables=over_vars, over_dim=args.over_dim,
-                       progress=_progress)
-    print("\n" + result.summary())
-    if args.report:
-        write_batch_report(result, args.report)
-        print("报告已写入：%s" % args.report)
-    return 0 if result.n_fail == 0 else 1
 
 
 def cmd_timeseries(args) -> int:
     """多文件时序 + 科学指标。"""
-    from .core import PlotSpec, render
-    from .core.indicators import ALL_INDICATORS, indicator_title
-    from .core.series import SeriesBuilder
-
-    paths = SeriesBuilder.expand(args.inputs)
-    if not paths:
-        print("没有找到任何 nc 文件", file=sys.stderr)
-        return 2
-    print("共 %d 个文件" % len(paths))
-
-    inds_raw = (args.indicators or "").strip()
-    if inds_raw.lower() in ("all", "*"):
-        inds = list(ALL_INDICATORS)
-    else:
-        inds = [s.strip() for s in inds_raw.split(",") if s.strip()]
-    if args.spectrum:
-        inds = ["spectrum", "summary"]
-
-    spec = PlotSpec(
-        kind="spectrum" if args.spectrum else "series",
-        variable=args.variable or "",
-        series_variable=args.variable or "",
-        series_stat=args.stat,
-        bbox=list(args.bbox) if args.bbox else None,
-        series_point=tuple(args.point) if args.point else None,
-        indicators=inds,
-        preset=args.preset,
-        dpi=args.dpi,
-        title=args.title or None,
-    )
     try:
-        res = render(spec, paths)
+        from .core import PlotSpec, render
+        from .core.indicators import ALL_INDICATORS, indicator_title
+        from .core.series import SeriesBuilder
+
+        paths = SeriesBuilder.expand(args.inputs)
+        if not paths:
+            print("没有找到任何 nc 文件", file=sys.stderr)
+            return 2
+        print("共 %d 个文件" % len(paths))
+
+        inds_raw = (args.indicators or "").strip()
+        if inds_raw.lower() in ("all", "*"):
+            inds = list(ALL_INDICATORS)
+        else:
+            inds = [s.strip() for s in inds_raw.split(",") if s.strip()]
+        if args.spectrum:
+            inds = ["spectrum", "summary"]
+
+        spec = PlotSpec(
+            kind="spectrum" if args.spectrum else "series",
+            variable=args.variable or "",
+            series_variable=args.variable or "",
+            series_stat=args.stat,
+            bbox=list(args.bbox) if args.bbox else None,
+            series_point=tuple(args.point) if args.point else None,
+            indicators=inds,
+            preset=args.preset,
+            dpi=args.dpi,
+            title=args.title or None,
+        )
+        try:
+            res = render(spec, paths)
+        except Exception as exc:                        # noqa: BLE001
+            print("错误：时序计算失败：%s" % _err_text(exc), file=sys.stderr)
+            return 1
+
+        out = res.save(args.out)
+        print("已输出：%s" % out)
+
+        ts = res.series
+        if ts is not None:
+            print("")
+            print("序列：%s" % ts.caption())
+            print("  文件 %d 个（成功 %d），时间轴来源：%s"
+                  % (ts.meta.get("n_files", 0), ts.meta.get("n_ok", 0),
+                     ts.time_source))
+            for w in (ts.meta.get("builder_warnings") or []):
+                print("  ⚠ %s" % w)
+        for r in (res.indicators or []):
+            if r.annotation:
+                print("  %-16s %s" % (indicator_title(r.key), r.annotation))
+            for k, v in (r.table or [])[:3]:
+                print("      %-14s %s" % (k, v))
+        return 0
     except Exception as exc:                            # noqa: BLE001
-        print("计算失败：%s: %s" % (type(exc).__name__, exc), file=sys.stderr)
-        return 1
-
-    out = res.save(args.out)
-    print("已输出：%s" % out)
-
-    ts = res.series
-    if ts is not None:
-        print("")
-        print("序列：%s" % ts.caption())
-        print("  文件 %d 个（成功 %d），时间轴来源：%s"
-              % (ts.meta.get("n_files", 0), ts.meta.get("n_ok", 0),
-                 ts.time_source))
-        for w in (ts.meta.get("builder_warnings") or []):
-            print("  ⚠ %s" % w)
-    for r in (res.indicators or []):
-        if r.annotation:
-            print("  %-16s %s" % (indicator_title(r.key), r.annotation))
-        for k, v in (r.table or [])[:3]:
-            print("      %-14s %s" % (k, v))
-    return 0
+        print("错误：%s" % _err_text(exc), file=sys.stderr)
+        return 2
 
 
 def cmd_export(args) -> int:
     """把数据导出成 CSV / NPZ / 文本（对应 Panoply 的 Export Data）。"""
-    from .core import export as ex
     try:
+        from .core import export as ex
         with NcSource(args.dataset) as src:
             if args.all_overview:
                 path = ex.export_overview(src, args.out)
@@ -376,8 +420,8 @@ def cmd_export(args) -> int:
                     path = ex.export_labeled_text(src, var, args.out)
             print("已导出：%s" % path)
         return 0
-    except NcSourceError as exc:
-        print("错误：%s" % exc, file=sys.stderr)
+    except Exception as exc:                            # noqa: BLE001
+        print("错误：%s" % _err_text(exc), file=sys.stderr)
         return 2
 
 

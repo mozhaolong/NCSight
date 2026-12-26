@@ -14,7 +14,97 @@ Qt 界面主题：简约白色风格
 
 from __future__ import annotations
 
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
+
 from ..style import UI
+
+
+class CheckMarkProxyStyle(QProxyStyle):
+    """统一绘制复选框：选中态绘制白色勾号，避免 QSS image:none 吞掉标记。
+
+    不依赖任何外部图片/临时文件，离屏与跨平台表现一致。
+    """
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        try:
+            if metric in (QStyle.PM_IndicatorWidth, QStyle.PM_IndicatorHeight):
+                return 14
+        except Exception:                                   # noqa: BLE001
+            pass
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        try:
+            if element == QStyle.PE_IndicatorCheckBox:
+                self._draw_checkbox(option, painter)
+                return
+        except Exception:                                   # noqa: BLE001
+            # 绘制失败时回退到基类样式，绝不留下空白勾选态
+            pass
+        super().drawPrimitive(element, option, painter, widget)
+
+    @staticmethod
+    def _draw_checkbox(option, painter) -> None:
+        rect = QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5)
+        checked = bool(option.state & QStyle.State_On)
+        enabled = bool(option.state & QStyle.State_Enabled)
+        hover = bool(option.state & QStyle.State_MouseOver)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if checked:
+            bg = QColor(UI["accent"]) if enabled else QColor("#e4e4e7")
+            border = QColor(UI["accent"]) if enabled else QColor(UI["border_strong"])
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(bg)
+            painter.drawRoundedRect(rect, 3.0, 3.0)
+            pen = QPen(QColor("#ffffff") if enabled else QColor("#a1a1aa"))
+            pen.setWidthF(max(1.5, rect.width() * 0.14))
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            path = QPainterPath()
+            path.moveTo(QPointF(rect.left() + rect.width() * 0.22,
+                                rect.top() + rect.height() * 0.52))
+            path.lineTo(QPointF(rect.left() + rect.width() * 0.43,
+                                rect.top() + rect.height() * 0.73))
+            path.lineTo(QPointF(rect.left() + rect.width() * 0.79,
+                                rect.top() + rect.height() * 0.28))
+            painter.drawPath(path)
+        else:
+            border = QColor(UI["accent"] if hover else UI["border_strong"])
+            fill = QColor(UI["window"] if enabled else "#f4f4f5")
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 3.0, 3.0)
+        painter.restore()
+
+
+#: 当前已安装复选框勾号代理样式的 QApplication（幂等判定）
+_CHECK_STYLE_APP = None
+
+
+def install_check_style(app=None) -> bool:
+    """给当前 QApplication 安装复选框勾号代理样式（幂等）。"""
+    global _CHECK_STYLE_APP
+    try:
+        app = app or QApplication.instance()
+        if app is None:
+            return False
+        if _CHECK_STYLE_APP is app:
+            return True
+        base = app.style()
+        if isinstance(base, CheckMarkProxyStyle):
+            _CHECK_STYLE_APP = app
+            return True
+        app.setStyle(CheckMarkProxyStyle(base))
+        _CHECK_STYLE_APP = app
+        return True
+    except Exception:                                       # noqa: BLE001
+        # 极端无 Qt 控件环境下降级为系统默认绘制，不阻断界面启动
+        return False
 
 
 #: 界面字体候选（按优先级）。与 matplotlib 的候选表保持一致的思路：
@@ -46,14 +136,16 @@ def resolve_ui_font() -> str:
 def build_stylesheet(font_family: str = None) -> str:
     """生成全局 QSS。font_family 由 resolve_ui_font() 决定。"""
     fam = font_family or resolve_ui_font()
+    install_check_style()
     return f"""
 /* ---------- 基础 ---------- */
 QWidget {{
-    background: {UI['window']};
     color: {UI['text']};
     font-family: "{fam}";
     font-size: 13px;
 }}
+QMainWindow, QDialog, QSplitter {{ background: {UI['window']}; }}
+QWidget#Panel, QWidget#PanelBody {{ background: {UI['panel']}; }}
 QMainWindow::separator {{ background: {UI['border']}; width: 1px; height: 1px; }}
 
 /* ---------- 菜单栏 ---------- */
@@ -158,19 +250,18 @@ QComboBox QAbstractItemView {{
 }}
 
 QCheckBox, QRadioButton {{ spacing: 7px; padding: 2px 0; }}
-QCheckBox::indicator, QRadioButton::indicator {{
+/* QCheckBox 的指示器由 CheckMarkProxyStyle 直接绘制（选中态含白色勾号），
+   这里不再用 QSS 覆写，避免 background 覆盖后勾号消失。 */
+QRadioButton::indicator {{
     width: 14px; height: 14px;
     border: 1px solid {UI['border_strong']};
     background: {UI['window']};
+    border-radius: 7px;
 }}
-QCheckBox::indicator {{ border-radius: 3px; }}
-QRadioButton::indicator {{ border-radius: 7px; }}
-QCheckBox::indicator:hover, QRadioButton::indicator:hover {{ border-color: {UI['accent']}; }}
-QCheckBox::indicator:checked {{ background: {UI['accent']}; border-color: {UI['accent']};
-    image: none; }}
+QRadioButton::indicator:hover {{ border-color: {UI['accent']}; }}
 QRadioButton::indicator:checked {{ background: {UI['accent']}; border-color: {UI['accent']};
     border-width: 4px; }}
-QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{
+QRadioButton::indicator:disabled {{
     background: #f4f4f5; border-color: {UI['border']}; }}
 
 /* ---------- 滑块 ---------- */

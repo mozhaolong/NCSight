@@ -30,6 +30,18 @@ def _cmap_items():
 class ScalePanel(PanelBase):
     title = "色标"
 
+    def __init__(self, parent=None):
+        # 数据提供者：主窗口注入，用于把真实 FieldData 的 1%~99% 分位数写入色标范围
+        self._data_provider = None
+        self._resolved_cmap = ""
+        self._effective_range = None
+        self._fit_requested = False
+        super().__init__(parent)
+
+    def set_data_provider(self, provider) -> None:
+        """注入返回当前已渲染 FieldData 的回调（可为 None）。"""
+        self._data_provider = provider
+
     def _build(self) -> None:
         from PySide6.QtWidgets import QVBoxLayout
         lay = QVBoxLayout(self)
@@ -63,6 +75,9 @@ class ScalePanel(PanelBase):
         self.cmap_combo = combo(_cmap_items(), "auto")
         self.hook(self.cmap_combo, "currentIndexChanged")
         s2.add_row("配色", self.cmap_combo)
+        # 回显实际解析到的色表名称与当前有效范围来源（如 当前：thermal（范围 -0.4 ~ 30.7））
+        self.cmap_info_label = label("当前：渲染后显示实际色表与范围", wrap=True)
+        s2.add_widget(self.cmap_info_label)
 
         self.table_row = line(placeholder="或选择一个 .cpt / .act / .rgb 文件")
         btn = button("浏览…", self._pick_table, flat=True)
@@ -124,13 +139,30 @@ class ScalePanel(PanelBase):
     def _on_manual_scale(self, *_args) -> None:
         if self._blocked:
             return
+        # 手动改范围后不再自动强制 fit_data
+        self._fit_requested = False
         if self.auto_check.isChecked():
             self.auto_check.setChecked(False)     # 会触发 toggled -> notify
         else:
             self.notify()
 
+    def _update_cmap_info(self) -> None:
+        """刷新「当前：色表名（范围 vmin ~ vmax）」回显标签。"""
+        if not hasattr(self, "cmap_info_label"):
+            return
+        name = self._resolved_cmap or "等待渲染"
+        rng = self._effective_range
+        if rng is not None:
+            lo, hi = rng
+            text = "当前：%s（范围 %.4g ~ %.4g）" % (name, float(lo), float(hi))
+        else:
+            text = "当前：%s" % name
+        self.cmap_info_label.setText(text)
+
     def set_effective_range(self, vmin: float, vmax: float) -> None:
         """自动模式下，把实际生效的范围回显到输入框（不触发信号）。"""
+        self._effective_range = (float(vmin), float(vmax))
+        self._update_cmap_info()
         if not self.auto_check.isChecked():
             return
         self.vmin.blockSignals(True)
@@ -142,6 +174,13 @@ class ScalePanel(PanelBase):
             self.vmin.blockSignals(False)
             self.vmax.blockSignals(False)
 
+    def set_effective_cmap(self, name: str, vmin=None, vmax=None) -> None:
+        """显示当前实际解析出的色表名称与有效数值范围。"""
+        self._resolved_cmap = str(name or "")
+        if vmin is not None and vmax is not None:
+            self._effective_range = (float(vmin), float(vmax))
+        self._update_cmap_info()
+
     def _pick_table(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "选择色表文件", "",
@@ -149,8 +188,65 @@ class ScalePanel(PanelBase):
         if path:
             self.table_row.setText(path)
 
+    @staticmethod
+    def _fit_percentiles(fd):
+        """从当前有效 FieldData 计算 1%~99% 分位数，返回 (lo, hi) 或 None。"""
+        if fd is None or getattr(fd, "values", None) is None:
+            return None
+        try:
+            import numpy as np
+            arr = np.ma.asarray(fd.values).astype("float64")
+            data = np.ma.masked_invalid(arr).filled(np.nan)
+            vals = data[np.isfinite(data)]
+            if vals.size < 2:
+                return None
+            lo, hi = np.percentile(vals, [1.0, 99.0])
+            if not (np.isfinite(lo) and np.isfinite(hi)):
+                return None
+            if hi <= lo:
+                hi = lo + 1.0
+            return float(lo), float(hi)
+        except Exception:                                   # noqa: BLE001
+            return None
+
     def _fit_data(self) -> None:
-        self.auto_check.setChecked(True)
+        """
+        贴合当前数据：若有已渲染数据的真实 FieldData，直接按其 1%~99% 分位数
+        写入 vmin/vmax 并取消「自动」，避免再次被文件头 display_max=45 劫持。
+        """
+        fd = None
+        try:
+            if callable(self._data_provider):
+                fd = self._data_provider()
+        except Exception:                                   # noqa: BLE001
+            fd = None
+        rng = self._fit_percentiles(fd)
+        if rng is not None:
+            lo, hi = rng
+            # 程序化改值，屏蔽信号后统一 notify 一次
+            self.auto_check.blockSignals(True)
+            self.vmin.blockSignals(True)
+            self.vmax.blockSignals(True)
+            try:
+                self.auto_check.setChecked(False)
+                self.vmin.setValue(round(lo, 4))
+                self.vmax.setValue(round(hi, 4))
+            finally:
+                self.auto_check.blockSignals(False)
+                self.vmin.blockSignals(False)
+                self.vmax.blockSignals(False)
+            self._fit_requested = True
+            self._effective_range = (float(lo), float(hi))
+            self._update_cmap_info()
+            self.notify()
+            return
+        # 暂无渲染数据时退回自动模式；下一次渲染后再按实际数据拟合
+        self.auto_check.blockSignals(True)
+        try:
+            self.auto_check.setChecked(True)
+        finally:
+            self.auto_check.blockSignals(False)
+        self._fit_requested = False
         self.notify()
 
     def _center_zero(self) -> None:
@@ -165,6 +261,11 @@ class ScalePanel(PanelBase):
             self.vmin.setValue(float(spec.vmin))
         if spec.vmax is not None:
             self.vmax.setValue(float(spec.vmax))
+        self._fit_requested = bool(getattr(spec, "fit_data", False))
+        self._effective_range = (
+            (float(spec.vmin), float(spec.vmax))
+            if (spec.vmin is not None and spec.vmax is not None) else None)
+        self._update_cmap_info()
         idx = self.cmap_combo.findData(spec.cmap)
         self.cmap_combo.setCurrentIndex(max(0, idx))
         self.table_row.setText(spec.table_path or "")
@@ -214,3 +315,7 @@ class ScalePanel(PanelBase):
             if v1 <= v0:
                 v1 = v0 + 1.0
             spec.vmin, spec.vmax = v0, v1
+        # 兼容并行任务 T2 新增的 fit_data 字段：仅在用户点「贴合数据」后强制
+        if hasattr(spec, "fit_data"):
+            spec.fit_data = bool(self._fit_requested
+                                 and not self.auto_check.isChecked())

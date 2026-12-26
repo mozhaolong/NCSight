@@ -14,7 +14,7 @@ log: false
 center_zero: true
 show_colorbar: true
 colorbar_location: right
-colorbar_label: SST 距平 [degree_C]
+colorbar_label: null
 colorbar_ticks: null
 projection: PlateCarree
 lon0: 0.0

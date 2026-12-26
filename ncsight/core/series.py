@@ -164,6 +164,10 @@ class TimeSeries:
 
     def clean(self) -> "TimeSeries":
         m = self.valid
+        # 同步剔除时间为 NaT 的样本，避免污染后续趋势/MK/Sen 指标
+        t = np.asarray(self.time)
+        if np.issubdtype(t.dtype, np.datetime64):
+            m = m & ~np.isnat(t)
         return TimeSeries(
             time=self.time[m], values=self.values[m].astype("float64"),
             label=self.label, units=self.units, long_name=self.long_name,
@@ -184,8 +188,12 @@ class TimeSeries:
 
     def t_days(self) -> np.ndarray:
         """时间换算成"天"（浮点，保留亚日秒级精度）。"""
-        t = self.time.astype("datetime64[s]").astype("int64").astype("float64")
-        return t / 86400.0
+        t = self.time.astype("datetime64[s]")
+        sec = t.astype("int64").astype("float64")
+        # NaT 在 int64 中是极小负数：必须转成 NaN，绝不能让 -1.7e9 漏进回归/趋势
+        if np.issubdtype(np.asarray(t).dtype, np.datetime64):
+            sec = np.where(np.isnat(t), np.nan, sec)
+        return sec / 86400.0
 
     def stats(self) -> Dict[str, float]:
         v = self.values[self.valid]
@@ -278,14 +286,14 @@ class SeriesBuilder:
         if not self.paths:
             raise NcSourceError("没有可用的文件")
 
-        times: List[np.datetime64] = []
-        values: List[float] = []
+        entries: List[tuple] = []
         src_kind = None
         label = units = long_name = ""
         variable = self.variable
-        ok_files, bad_files = 0, []
+        bad_files: List[tuple] = []
+        skipped_no_time: List[str] = []
 
-        # —— 第一遍：先探明时间轴来源与变量 ——
+        # —— 第一遍：先探明文件名中的日期 ——
         probe: List[Optional[np.datetime64]] = []
         for p in self.paths:
             probe.append(parse_date_from_name(p))
@@ -305,17 +313,40 @@ class SeriesBuilder:
                     variable = self.pick_variable([src])
 
                 # ★ 按窗口读 ★
-                # 时序通常只关心一个区域。不这么做的话，每个文件都要先把
-                # 整幅全球场读进内存（4320x8640 解包后约 300 MB）再裁掉 99%，
-                # 几百个文件下来又慢又吃内存。
+                # 时序通常只关心一个区域/单点。单点模式必须以原始分辨率读取
+                # 目标点周边的小窗口，不能在全局降采样后的粗网格上取最近点。
                 window = None
-                try:
+                if self.point is not None:
+                    lon_p, lat_p = float(self.point[0]), float(self.point[1])
+                    pad = 0.5
+                    point_bbox = [lon_p - pad, lon_p + pad,
+                                  lat_p - pad, lat_p + pad]
+                    try:
+                        window = src.plan_read_window(variable, point_bbox, 0)
+                    except ValueError:
+                        # 点落在粗网格格点之间（±0.5° 内无格点）：直接定位最近格点
+                        vi_p = src.variables.get(variable)
+                        if vi_p is None or len(vi_p.dims) < 2:
+                            raise
+                        ydim_p, xdim_p = vi_p.dims[-2], vi_p.dims[-1]
+                        xp = src.read_axis(xdim_p)
+                        yp = src.read_axis(ydim_p)
+                        xa_p = src.axes.get(xdim_p)
+                        ya_p = src.axes.get(ydim_p)
+                        if xa_p is not None and ya_p is not None and \
+                                xa_p.role is AxisRole.LAT and ya_p.role is AxisRole.LON:
+                            xi_p = int(np.argmin(np.abs(xp - lat_p)))
+                            yi_p = int(np.argmin(np.abs(yp - lon_p)))
+                        else:
+                            xi_p = int(np.argmin(np.abs(xp - lon_p)))
+                            yi_p = int(np.argmin(np.abs(yp - lat_p)))
+                        window = {ydim_p: (yi_p, yi_p + 1, 1),
+                                  xdim_p: (xi_p, xi_p + 1, 1)}
+                else:
                     window = src.plan_read_window(variable, self.region,
                                                   self.max_cells)
-                except Exception:                       # noqa: BLE001
-                    window = None
 
-                # 时间：① 文件内 time 变量  ② 文件名  ③ 序号
+                # 时间：① 文件内 time 变量  ② 文件名  ③ 序号（仅全无时间时兜底）
                 t_arr = decode_time_axis(src)
                 t_flat = np.asarray(t_arr).ravel() if (t_arr is not None and t_arr.size) else None
 
@@ -343,23 +374,24 @@ class SeriesBuilder:
 
                     t = None
                     if t_flat is not None and step < t_flat.size:
-                        t = t_flat[step]
-                        src_kind = src_kind or "variable"
+                        cand = t_flat[step]
+                        if not np.isnat(np.datetime64(cand)):
+                            t = cand
+                            src_kind = src_kind or "variable"
                     elif t_flat is not None and n_steps == 1:
-                        t = t_flat[0]
-                        src_kind = src_kind or "variable"
-                    elif probe[i] is not None and n_steps == 1:
+                        cand = t_flat[0]
+                        if not np.isnat(np.datetime64(cand)):
+                            t = cand
+                            src_kind = src_kind or "variable"
+                    if t is None and probe[i] is not None and n_steps == 1:
                         t = probe[i]
                         src_kind = src_kind or "filename"
-                    if t is None:
-                        t = np.datetime64("NaT")
-                        src_kind = "index"
 
                     val = self._reduce(fd)
                     if not np.isfinite(val):
                         continue
-                    times.append(t)
-                    values.append(float(val))
+                    entries.append((t, float(val), fd.long_name or variable,
+                                    fd.units, fd.long_name, os.path.basename(path)))
                     label = label or fd.long_name or variable
                     units = units or fd.units
                     long_name = long_name or fd.long_name
@@ -368,7 +400,6 @@ class SeriesBuilder:
                 if not file_ok:
                     bad_files.append((os.path.basename(path), "该时次无有效数据"))
                     continue
-                ok_files += 1
             except Exception as exc:                    # noqa: BLE001
                 bad_files.append((os.path.basename(path), str(exc)))
             finally:
@@ -377,18 +408,41 @@ class SeriesBuilder:
                 except Exception:                       # noqa: BLE001
                     pass
 
-        # —— 时间轴兜底：全都没有时间就退回序号 ——
-        if src_kind is None:
-            src_kind = "index"
-        if all(np.isnat(np.datetime64(t)) for t in times):
-            self.warnings.append("未能从文件或文件名识别时间，横轴改用样本序号")
-            base = np.datetime64("1970-01-01", "s")
-            times = [base + np.timedelta64(k, "D") for k in range(len(times))]
-            src_kind = "index"
-
-        if not values:
+        if not entries:
             raise NcSourceError("所有文件都没能取出数据（%d 个失败）"
                                 % len(bad_files))
+
+        # —— 时间轴整理：逐条校验时间，绝不让 NaT 混进有效序列 ——
+        valid_entries = [e for e in entries
+                         if e[0] is not None and not np.isnat(np.datetime64(e[0]))]
+        if not valid_entries:
+            # 全部文件都没有可识别时间 → 才兜底为样本序号
+            self.warnings.append("未能从文件或文件名识别时间，横轴改用样本序号")
+            base = np.datetime64("1970-01-01", "s")
+            times = [base + np.timedelta64(k, "D") for k in range(len(entries))]
+            values = [e[1] for e in entries]
+            accepted_entries = entries
+            src_kind = "index"
+        else:
+            times = [e[0] for e in valid_entries]
+            values = [e[1] for e in valid_entries]
+            accepted_entries = valid_entries
+            missing = [e for e in entries
+                       if e[0] is None or np.isnat(np.datetime64(e[0]))]
+            seen_skip = set()
+            for e in missing:
+                fn = e[5]
+                if fn not in seen_skip:
+                    seen_skip.add(fn)
+                    skipped_no_time.append(fn)
+            if skipped_no_time:
+                self.warnings.append(
+                    "%d 个文件缺少可识别时间，已跳过：%s"
+                    % (len(skipped_no_time), ", ".join(skipped_no_time)))
+
+        if src_kind is None:
+            src_kind = "index"
+        ok_files = len({e[5] for e in accepted_entries})
         if bad_files:
             self.warnings.append("%d 个文件被跳过" % len(bad_files))
 
@@ -404,6 +458,7 @@ class SeriesBuilder:
             stat=self.stat, region=self.region, time_source=src_kind,
             meta={"n_files": len(self.paths), "n_ok": ok_files,
                   "n_bad": len(bad_files), "bad_files": bad_files[:20],
+                  "skipped_no_time": skipped_no_time,
                   "warnings": list(self.warnings),
                   "point": self.point},
         ).sort()
@@ -417,7 +472,7 @@ class SeriesBuilder:
         # ★ 先降采样再裁切：这样所有文件用的是同一个步长，
         #   各时次的空间权重完全一致，序列才可比。
         # 已经按窗口读过（区域与步长都定好了）就不用重复做。
-        if self.max_cells > 0 and not already_windowed:
+        if self.max_cells > 0 and not already_windowed and self.point is None:
             fd = coarsen_field(fd, self.max_cells)
 
         if self.point is not None and fd.x is not None and fd.y is not None:

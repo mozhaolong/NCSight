@@ -27,8 +27,9 @@ from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QApplication, QFileDialog, QLabel,
-                               QMainWindow, QMessageBox, QProgressBar,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog,
+                               QHBoxLayout, QInputDialog, QLabel, QMainWindow,
+                               QMenu, QMessageBox, QProgressBar, QPushButton,
                                QSplitter, QStatusBar, QToolBar, QVBoxLayout,
                                QWidget)
 
@@ -40,7 +41,7 @@ from . import dialogs, icons
 from .panels import CONTROL_PANEL_CLASSES, SourcePanel, scrollable
 from .plot_view import MODES, PlotView
 from .render_worker import RenderService
-from .theme import UI
+from .theme import UI, install_check_style
 
 
 class MainWindow(QMainWindow):
@@ -54,10 +55,15 @@ class MainWindow(QMainWindow):
         self._session = Session.create()
         self._spec = PlotSpec()
         self._last_error = ""
+        self._last_data = None                 # 最近一次成功渲染的 FieldData（供贴合数据用）
+        self._last_cmap_name = ""
         self._panels: List = []
         self._datasets: List[str] = []          # 已加载的全部数据集（时序也用它）
         self._series_paths: List[str] = []      # 时序分析用的文件集合
         self._series_panel = None
+        self._tree_font_px = 11.5               # 变量树/info 数值字号状态（可连续增减）
+        self._preset_names: List[str] = []
+        self.setAcceptDrops(True)
 
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
@@ -78,6 +84,10 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_statusbar()
         self._restore_geometry()
+        install_check_style()
+        self._refresh_presets()
+        self._refresh_recent_menu()
+        self._update_action_states()
 
         if dataset:
             QTimer.singleShot(60, lambda: self.open_dataset(dataset))
@@ -101,11 +111,12 @@ class MainWindow(QMainWindow):
         self.source_panel.datasetActivated.connect(self._on_dataset_activated)
         self.source_panel.datasetsRemoved.connect(self._on_datasets_removed)
 
-        # 中：画布
+        # 中：画布（上方为场景预设栏 + 诊断提示条）
         self.plot_view = PlotView()
         self.plot_view.coordsChanged.connect(self._on_coords)
         self.plot_view.regionSelected.connect(self._on_region)
         self.plot_view.modeChanged.connect(lambda _m: self._sync_mode_buttons())
+        self.center_host = self._build_center_host()
 
         # 右：控制面板
         self.controls_host = QWidget()
@@ -137,6 +148,9 @@ class MainWindow(QMainWindow):
                 panel.addFilesRequested.connect(self.open_file)
                 panel.addDirRequested.connect(self.open_folder)
                 self._series_panel = panel
+            # 色标面板需要读取最近渲染的真实数据来计算 1%~99% 分位数
+            if hasattr(panel, "set_data_provider"):
+                panel.set_data_provider(self._current_scale_data)
             self._panels.append(panel)
             il.addWidget(panel)
         il.addStretch(1)
@@ -145,7 +159,7 @@ class MainWindow(QMainWindow):
         self.controls_host.setMaximumWidth(420)
 
         splitter.addWidget(self.source_panel)
-        splitter.addWidget(self.plot_view)
+        splitter.addWidget(self.center_host)
         splitter.addWidget(self.controls_host)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -155,32 +169,257 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(splitter)
 
     # ------------------------------------------------------------------
+    def _build_center_host(self) -> QWidget:
+        """主画布上方：场景预设一键栏 + 诊断警告轻提示条。"""
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QWidget()
+        bar.setObjectName("PresetBar")
+        bar.setStyleSheet(
+            "QWidget#PresetBar{background:%s;border-bottom:1px solid %s;}"
+            % (UI["window"], UI["border"]))
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(8, 5, 8, 5)
+        bl.setSpacing(6)
+        lbl = QLabel("场景预设")
+        lbl.setStyleSheet("color:%s;font-size:12px;" % UI["text_muted"])
+        bl.addWidget(lbl)
+
+        self.preset_combo = QComboBox()
+        self.preset_combo.setMinimumWidth(220)
+        self.preset_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.preset_combo.setMinimumContentsLength(22)
+        self.preset_combo.setToolTip(
+            "选择内置/用户场景预设，选中即应用到当前数据集（保留当前变量与切片）")
+        self.preset_combo.activated.connect(self._apply_selected_preset)
+        bl.addWidget(self.preset_combo, 1)
+
+        self.preset_apply_btn = QPushButton("应用")
+        self.preset_apply_btn.setToolTip("把所选场景预设的视觉参数应用到当前图")
+        self.preset_apply_btn.clicked.connect(
+            lambda _=False: self._apply_selected_preset())
+        bl.addWidget(self.preset_apply_btn)
+
+        self.preset_save_btn = QPushButton("存为预设…")
+        self.preset_save_btn.setToolTip("把当前绘图参数保存为可复用的用户场景预设")
+        self.preset_save_btn.clicked.connect(
+            lambda _=False: self._save_current_as_preset())
+        bl.addWidget(self.preset_save_btn)
+        lay.addWidget(bar)
+
+        self.warnings_label = QLabel("")
+        self.warnings_label.setWordWrap(True)
+        self.warnings_label.setVisible(False)
+        self.warnings_label.setStyleSheet(
+            "QLabel{background:#fffbeb;color:#92400e;border-bottom:1px solid #fde68a;"
+            "padding:5px 10px;font-size:12px;}")
+        lay.addWidget(self.warnings_label)
+        lay.addWidget(self.plot_view, 1)
+        return host
+
+    def _refresh_presets(self) -> None:
+        """从 ncsight.presets 刷新场景预设下拉列表（内置 + 用户自定义）。"""
+        try:
+            from ..presets import list_presets, PRESET_DESCRIPTIONS
+        except Exception:                                   # noqa: BLE001
+            return
+        try:
+            items = list_presets()
+        except Exception:                                   # noqa: BLE001
+            items = []
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.clear()
+            self._preset_names = []
+            for name, desc, path in items:
+                desc = desc or PRESET_DESCRIPTIONS.get(name, "")
+                label = "%s  —  %s" % (name, desc) if desc else name
+                self.preset_combo.addItem(label, name)
+                idx = self.preset_combo.count() - 1
+                tip = desc or PRESET_DESCRIPTIONS.get(name, "用户场景预设")
+                self.preset_combo.setItemData(idx, tip, Qt.ToolTipRole)
+                self.preset_combo.setItemData(
+                    idx, path, Qt.UserRole + 1)
+                self._preset_names.append(name)
+            if not self._preset_names:
+                self.preset_combo.addItem("（暂无可用预设）", "")
+            else:
+                self.preset_combo.setCurrentIndex(0)
+        finally:
+            self.preset_combo.blockSignals(False)
+
+    @staticmethod
+    def _leading_except_plot(vi) -> List[str]:
+        if vi is None:
+            return []
+        dims = list(getattr(vi, "dims", ()) or ())
+        n_plot = min(2, len(dims))
+        return dims[:max(0, len(dims) - n_plot)]
+
+    @staticmethod
+    def _label_matches_variable(label: str, variable: str, vi=None) -> bool:
+        """判断预设里硬编码的 colorbar_label 是否与当前变量匹配。"""
+        if not label:
+            return True
+        if not variable:
+            return False
+        text = str(label).strip().lower()
+        names = [str(variable).strip().lower()]
+        if vi is not None:
+            for attr in ("name", "long_name", "standard_name", "label"):
+                val = getattr(vi, attr, "") or ""
+                if val:
+                    names.append(str(val).strip().lower())
+        # 已知硬编码 SST 标签：仅匹配海温变量
+        if "sst" in text or "海温" in label or "sea surface temp" in text:
+            return any(("sst" in n or "sea_surface_temperature" in n
+                        or "海温" in n or "sea surface temperature" in n)
+                       for n in names)
+        # 其它硬编码标签：若首词与变量名明显不同则视为不匹配
+        token = text.split()[0].strip("[]()（）") if text.split() else ""
+        if token and any(n == token or token in n or n in token for n in names):
+            return True
+        return not any(ch.isalpha() for ch in token) or token in ("", "sst")
+
+    def _apply_selected_preset(self, index=None) -> None:
+        if not isinstance(index, int) or index < 0:
+            index = self.preset_combo.currentIndex()
+        name = self.preset_combo.itemData(index) or ""
+        if not name:
+            self.hint_label.setText("请选择一个场景预设")
+            return
+        self.apply_preset(name)
+
+    def apply_preset(self, name: str) -> None:
+        """应用一套场景预设：只覆盖视觉/投影/掩膜/版式字段，保留数据与变量。"""
+        try:
+            from ..presets import load_preset
+            preset = load_preset(name)
+        except Exception as exc:                            # noqa: BLE001
+            self._error("载入预设失败", str(exc))
+            return
+        current = self._spec
+        new = preset.clone() if preset is not None else PlotSpec()
+        variable = current.variable or ""
+        vi = None
+        if self._source is not None and variable:
+            vi = self._source.variables.get(variable)
+        # 1) 保留当前变量与已打开数据集
+        new.variable = variable or new.variable
+        # 2) 保留当前图型（若对当前变量有效）
+        cur_kind = current.kind or new.kind
+        if vi is not None and getattr(vi, "plot_options", None):
+            if cur_kind in vi.plot_options:
+                new.kind = cur_kind
+            elif new.kind not in vi.plot_options:
+                new.kind = vi.plot_options[0]
+        else:
+            new.kind = cur_kind or new.kind
+        # 3) select：仅合并当前变量兼容的维度，并优先保留当前切片
+        leading = set(self._leading_except_plot(vi))
+        merged = {}
+        psel = getattr(preset, "select", None)
+        if isinstance(psel, dict):
+            for k, v in psel.items():
+                if vi is None or k in leading:
+                    merged[k] = v
+        csel = getattr(current, "select", None)
+        if isinstance(csel, dict):
+            for k, v in csel.items():
+                if vi is None or k in leading:
+                    merged[k] = v
+        # 逐维校验范围，避免越界索引
+        if vi is not None:
+            dims = list(getattr(vi, "dims", ()) or ())
+            shape = list(getattr(vi, "shape", ()) or ())
+            for k in list(merged.keys()):
+                if k not in leading:
+                    del merged[k]
+                    continue
+                val = merged[k]
+                if isinstance(val, str):
+                    continue
+                try:
+                    size = int(shape[dims.index(k)])
+                    iv = int(val)
+                except Exception:                           # noqa: BLE001
+                    del merged[k]
+                    continue
+                if iv < 0:
+                    iv += size
+                if iv < 0 or iv >= size:
+                    iv = 0
+                merged[k] = iv
+        new.select = merged
+        # 4) 预设硬编码色标标题若不匹配当前变量，清掉避免污染
+        if getattr(new, "colorbar_label", None) and not self._label_matches_variable(
+                new.colorbar_label, new.variable, vi):
+            new.colorbar_label = None
+        # 5) 保留当前矢量配对与导出路径
+        new.vector_variable = (getattr(current, "vector_variable", "") or
+                               getattr(preset, "vector_variable", "") or "")
+        new.outfile = getattr(current, "outfile", None)
+        self._spec = new
+        self._sync_panels_from_spec()
+        self.hint_label.setText("已应用场景预设：%s" % name)
+        self.request_render()
+
+    def _save_current_as_preset(self) -> None:
+        name, ok = QInputDialog.getText(self, "存为预设", "预设名称：")
+        if not ok:
+            return
+        name = (name or "").strip()
+        if not name:
+            self._error("预设名称无效", "预设名称不能为空。")
+            return
+        try:
+            from ..presets import save_preset
+            spec = self._collect_spec().clone()
+            save_preset(name, spec)
+        except Exception as exc:                            # noqa: BLE001
+            self._error("保存预设失败", str(exc))
+            return
+        self._refresh_presets()
+        idx = self.preset_combo.findData(name)
+        if idx >= 0:
+            self.preset_combo.setCurrentIndex(idx)
+        self.hint_label.setText("已存为场景预设：%s" % name)
+
+    # ------------------------------------------------------------------
     def _build_menus(self) -> None:
         mb = self.menuBar()
 
         m = mb.addMenu("文件(&F)")
         self._act(m, "打开数据集…（可多选）", self.open_file, QKeySequence.Open)
         self._act(m, "打开文件夹（批量加入 nc）…", self.open_folder)
-        self._act(m, "打开最近的数据", self._reopen_last)
+        self.recent_menu = QMenu("打开最近的数据", self)
+        m.addMenu(self.recent_menu)
         m.addSeparator()
-        self._act(m, "保存图像…", self.export_image, QKeySequence.Save)
-        self._act(m, "复制图像到剪贴板", self.copy_image)
+        self.act_export_image = self._act(
+            m, "保存图像…", self.export_image, QKeySequence.Save)
+        self.act_copy_image = self._act(m, "复制图像到剪贴板", self.copy_image)
         m.addSeparator()
-        self._act(m, "导出数据…", self.export_data)
-        self._act(m, "导出动画…", self.export_animation)
+        self.act_export_data = self._act(m, "导出数据…", self.export_data)
+        self.act_export_animation = self._act(
+            m, "导出动画…", self.export_animation)
         self._act(m, "批量出图…", self.batch_plot)
         m.addSeparator()
-        self._act(m, "保存绘图配置…", self.save_spec, "Ctrl+Shift+S")
+        self.act_save_spec = self._act(
+            m, "保存绘图配置…", self.save_spec, "Ctrl+Shift+S")
         self._act(m, "载入绘图配置…", self.load_spec)
         m.addSeparator()
-        self._act(m, "保存会话…", self.save_session)
+        self.act_save_session = self._act(m, "保存会话…", self.save_session)
         self._act(m, "打开会话…", self.load_session)
         m.addSeparator()
         self._act(m, "退出", self.close, QKeySequence.Quit)
         self.menu_file = m
 
         m = mb.addMenu("视图(&V)")
-        self._act(m, "重置视图", self.reset_view, "Ctrl+0")
+        self.act_reset_view = self._act(m, "重置视图", self.reset_view, "Ctrl+0")
         m.addSeparator()
         self.act_show_left = self._act(m, "显示变量面板", self._toggle_left,
                                        "Ctrl+Alt+L", checkable=True, checked=True)
@@ -209,9 +448,12 @@ class MainWindow(QMainWindow):
         self.menu_plot = m
 
         m = mb.addMenu("分析(&A)")
-        self._act(m, "计算距平（相对时间平均）", self.analyze_anomaly)
-        self._act(m, "区域平均时间序列", self.analyze_region_series)
-        self._act(m, "矢量合成（U/V → 大小）", self.analyze_vector_magnitude)
+        self.act_analyze_anomaly = self._act(
+            m, "计算距平（相对时间平均）", self.analyze_anomaly)
+        self.act_analyze_region = self._act(
+            m, "区域平均时间序列", self.analyze_region_series)
+        self.act_analyze_vector = self._act(
+            m, "矢量合成（U/V → 大小）", self.analyze_vector_magnitude)
         self.menu_analysis = m
 
         m = mb.addMenu("帮助(&H)")
@@ -242,10 +484,17 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
         self.toolbar = tb
 
-        def add(name, tip, slot, text=None):
+        def add(name, tip, slot, text=None, checkable=False,
+                checked=False):
             a = QAction(icons.line_icon(name), text or tip, self)
             a.setToolTip(tip)
-            a.triggered.connect(lambda _=False, s=slot: s())
+            a.setCheckable(bool(checkable))
+            if checkable:
+                a.setChecked(bool(checked))
+                if slot is not None:
+                    a.toggled.connect(slot)
+            else:
+                a.triggered.connect(lambda _=False, s=slot: s())
             tb.addAction(a)
             return a
 
@@ -253,12 +502,16 @@ class MainWindow(QMainWindow):
         add("folder", "打开文件夹，批量加入 nc 文件", self.open_folder, "文件夹")
         add("chart", "重新出图（F5）", self.request_render, "出图")
         tb.addSeparator()
-        add("export", "导出图像（PNG/PDF/SVG…）", self.export_image, "导出图")
-        add("table", "导出数据（CSV/NPZ）", self.export_data, "导出数据")
-        add("animation", "导出动画", self.export_animation, "动画")
+        self.tb_export_image = add(
+            "export", "导出图像（PNG/PDF/SVG…）", self.export_image, "导出图")
+        self.tb_export_data = add(
+            "table", "导出数据（CSV/NPZ）", self.export_data, "导出数据")
+        self.tb_export_animation = add(
+            "animation", "导出动画", self.export_animation, "动画")
         add("batch", "批量出图", self.batch_plot, "批量")
         tb.addSeparator()
-        add("save", "保存绘图配置（可复现）", self.save_spec, "存配置")
+        self.tb_save_spec = add(
+            "save", "保存绘图配置（可复现）", self.save_spec, "存配置")
         add("open", "载入绘图配置", self.load_spec, "读配置")
         tb.addSeparator()
 
@@ -277,10 +530,16 @@ class MainWindow(QMainWindow):
             tb.addAction(a)
             self.mode_buttons[key] = a
         tb.addSeparator()
-        add("fit", "重置视图（Ctrl+0）", self.reset_view, "重置")
+        self.tb_reset_view = add(
+            "fit", "重置视图（Ctrl+0）", self.reset_view, "重置")
         tb.addSeparator()
-        add("panel", "显示/隐藏变量面板", lambda: self.act_show_left.toggle(), None)
-        add("settings", "显示/隐藏绘图控制面板", lambda: self.act_show_right.toggle(), None)
+        # 最后两个面板开关用短文案并同步选中态，避免长 tooltip 当按钮文字把工具栏撑溢出
+        self.tb_show_left = add(
+            "panel", "显示/隐藏变量面板（Ctrl+Alt+L）",
+            self._toggle_left, "变量", checkable=True, checked=True)
+        self.tb_show_right = add(
+            "settings", "显示/隐藏绘图控制面板（Ctrl+Alt+R）",
+            self._toggle_right, "控制", checkable=True, checked=True)
 
     def _build_statusbar(self) -> None:
         sb = QStatusBar()
@@ -465,9 +724,12 @@ class MainWindow(QMainWindow):
         else:
             self.source_panel.set_source(None)
             self.source_panel.set_datasets([], "")
-            self.plot_view.prepare()
-            self.plot_view.canvas.draw_idle()
+            self._last_data = None
+            self._last_cmap_name = ""
+            self.plot_view.clear()
+            self._show_warnings(None)
             self.setWindowTitle("%s · %s" % (APP_NAME, APP_NAME_CN))
+            self._update_action_states()
 
     # ------------------------------------------------------------------
     def open_dataset(self, path: str) -> None:
@@ -480,6 +742,8 @@ class MainWindow(QMainWindow):
             self._source.close()
 
         self._source = src
+        self._last_data = None
+        self._last_cmap_name = ""
         if os.path.abspath(path) not in {os.path.abspath(p)
                                          for p in self._datasets}:
             self._datasets.append(os.path.abspath(path))
@@ -487,6 +751,7 @@ class MainWindow(QMainWindow):
         recent = [p for p in self._prefs.get("recent_files", []) if p != path]
         self._prefs["recent_files"] = [path] + recent[:9]
         save_prefs(self._prefs)
+        self._refresh_recent_menu()
 
         self.source_panel.set_source(src)
         for p in self._panels:
@@ -510,6 +775,7 @@ class MainWindow(QMainWindow):
             self.hint_label.setText("该数据集没有可制图的变量")
         self.setWindowTitle("%s · %s — %s" % (APP_NAME, APP_NAME_CN,
                                               os.path.basename(path)))
+        self._update_action_states()
 
     def _reopen_last(self) -> None:
         files = self._prefs.get("recent_files") or []
@@ -520,6 +786,136 @@ class MainWindow(QMainWindow):
             self.open_dataset(files[0])
         else:
             self._error("文件不存在", files[0])
+
+    # ------------------------------------------------------------------
+    # 最近文件子菜单
+    # ------------------------------------------------------------------
+    def _refresh_recent_menu(self) -> None:
+        menu = getattr(self, "recent_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        raw = self._prefs.get("recent_files") or []
+        files = [p for p in raw if isinstance(p, str) and os.path.exists(p)]
+        files = files[:10]
+        if not files:
+            act = menu.addAction("（暂无最近文件）")
+            act.setEnabled(False)
+        else:
+            for path in files:
+                act = menu.addAction(os.path.basename(path))
+                act.setToolTip(path)
+                act.triggered.connect(
+                    lambda _=False, p=path: self.open_dataset(p))
+        menu.addSeparator()
+        clear = menu.addAction("清空最近记录")
+        clear.setEnabled(bool(raw))
+        clear.triggered.connect(lambda _=False: self._clear_recent_files())
+
+    def _clear_recent_files(self) -> None:
+        self._prefs["recent_files"] = []
+        save_prefs(self._prefs)
+        self._refresh_recent_menu()
+        self.hint_label.setText("已清空最近记录")
+
+    # ------------------------------------------------------------------
+    # 全局拖拽打开文件 / 文件夹
+    # ------------------------------------------------------------------
+    SUPPORTED_DROP_EXTS = (".nc", ".nc4", ".hdf", ".h5", ".cdf")
+
+    def _drop_paths(self, mime, require_exists: bool = True) -> List[str]:
+        """从拖拽 MIME 中解析支持的数据文件/文件夹。"""
+        paths: List[str] = []
+        try:
+            if mime is None or not mime.hasUrls():
+                return paths
+        except Exception:                                   # noqa: BLE001
+            return paths
+        for url in mime.urls():
+            try:
+                if not url.isLocalFile():
+                    continue
+                p = url.toLocalFile()
+            except Exception:                               # noqa: BLE001
+                continue
+            if not p:
+                continue
+            if os.path.isdir(p):
+                try:
+                    from ..core.batch import find_datasets
+                    paths.extend(find_datasets(p, recursive=True))
+                except Exception:                           # noqa: BLE001
+                    from ..core.series import SeriesBuilder
+                    paths.extend(SeriesBuilder.expand([p]))
+                continue
+            if p.lower().endswith(self.SUPPORTED_DROP_EXTS):
+                if require_exists and not os.path.isfile(p):
+                    continue
+                paths.append(p)
+        seen = set()
+        out: List[str] = []
+        for p in paths:
+            ap = os.path.abspath(p)
+            if ap not in seen:
+                seen.add(ap)
+                out.append(ap)
+        return out
+
+    def dragEnterEvent(self, event) -> None:
+        try:
+            if self._drop_paths(event.mimeData(), require_exists=False):
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+        except Exception:                                   # noqa: BLE001
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        try:
+            paths = self._drop_paths(event.mimeData(), require_exists=True)
+        except Exception:                                   # noqa: BLE001
+            paths = []
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.add_datasets(paths, activate_first=True)
+
+    # ------------------------------------------------------------------
+    # 动作启用/禁用状态
+    # ------------------------------------------------------------------
+    def _update_action_states(self) -> None:
+        """无数据集/无图时禁用导出、保存、分析等动作，避免静默无反馈。"""
+        has_data = self._source is not None
+        has_plot = bool(getattr(self.plot_view, "has_plot", False))
+        need_plot = (has_data and has_plot)
+        for name in ("act_export_image", "tb_export_image",
+                     "act_copy_image", "act_reset_view", "tb_reset_view"):
+            act = getattr(self, name, None)
+            if act is not None:
+                act.setEnabled(need_plot)
+        for name in ("act_export_data", "tb_export_data",
+                     "act_export_animation", "tb_export_animation",
+                     "act_save_spec", "tb_save_spec",
+                     "act_save_session"):
+            act = getattr(self, name, None)
+            if act is not None:
+                act.setEnabled(has_data)
+        for name in ("act_analyze_anomaly", "act_analyze_region",
+                     "act_analyze_vector"):
+            act = getattr(self, name, None)
+            if act is not None:
+                act.setEnabled(has_data)
+        menu = getattr(self, "menu_analysis", None)
+        if menu is not None:
+            menu.setEnabled(has_data)
+            try:
+                menu.menuAction().setEnabled(has_data)
+            except Exception:                               # noqa: BLE001
+                pass
 
     def _leave_series_mode(self) -> None:
         """用户去点变量 / 改地图参数 = 想回到普通出图，退出时序模式。"""
@@ -550,14 +946,19 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(idx)
 
     def _bump_font(self, delta: int) -> None:
+        """基于数值字号状态连续调大/调小变量树与信息区字号（10~18px）。"""
+        cur = float(getattr(self, "_tree_font_px", 11.5))
+        size = max(10.0, min(18.0, cur + float(delta)))
+        self._tree_font_px = size
         tree = self.source_panel.tree
         f = tree.font()
-        size = max(7.0, min(16.0, f.pointSizeF() + delta))
-        f.setPointSizeF(size)
+        f.setPointSizeF(max(7.0, size - 2.0))
         tree.setFont(f)
         self.source_panel.info.setStyleSheet(
-            self.source_panel.info.styleSheet().replace(
-                "font-size:11.5px", "font-size:%.1fpx" % (size - 1.0)))
+            "QPlainTextEdit{border:none;border-top:1px solid %s;background:%s;"
+            "font-family:Consolas,'Cascadia Mono',monospace;"
+            "font-size:%.1fpx;color:%s;padding:8px;}"
+            % (UI["border"], UI["panel"], self._tree_font_px, UI["text"]))
 
     # ==================================================================
     # 渲染
@@ -689,6 +1090,9 @@ class MainWindow(QMainWindow):
             return
 
         self._last_error = ""
+        # 渲染诊断警告（如掩膜/底图降级）必须可见，绝不静默丢失
+        warnings = getattr(result, "warnings", None)
+        self._show_warnings(warnings)
 
         # 这次渲染是不是为了「导出全分辨率图」？
         if self._export_pending is not None:
@@ -699,14 +1103,20 @@ class MainWindow(QMainWindow):
             return
 
         self.plot_view.adopt(result)
+        self._last_data = getattr(result, "data", None)
         d = result.data
         if d is not None:
             try:
                 from ..core.plot.base import compute_range
-                lo, hi = compute_range(d, self._collect_spec())
+                spec_eff = getattr(result, "spec", None) or self._spec
+                lo, hi = compute_range(d, spec_eff)
+                cmap_name = self._cmap_name_from_result(result, spec_eff)
+                self._last_cmap_name = cmap_name
                 for p in self._panels:
                     if hasattr(p, "set_effective_range"):
                         p.set_effective_range(lo, hi)
+                        if hasattr(p, "set_effective_cmap"):
+                            p.set_effective_cmap(cmap_name, lo, hi)
                         break
             except Exception:                           # noqa: BLE001
                 pass
@@ -715,6 +1125,60 @@ class MainWindow(QMainWindow):
                 "%s · %s  |  n=%s  min=%.4g  max=%.4g  mean=%.4g"
                 % (result.spec.kind, d.name, s.get("n", 0), s.get("min", 0),
                    s.get("max", 0), s.get("mean", 0)))
+        self._update_action_states()
+
+    def _show_warnings(self, warnings) -> None:
+        """在画布顶部轻提示条展示渲染诊断警告，不再静默丢失。"""
+        label = getattr(self, "warnings_label", None)
+        if label is None:
+            return
+        if isinstance(warnings, str):
+            items = [warnings]
+        elif warnings:
+            try:
+                items = list(warnings)
+            except TypeError:
+                items = [warnings]
+        else:
+            items = []
+        texts = [str(w).strip() for w in items if str(w).strip()]
+        if texts:
+            label.setText("诊断提示：" + "；".join(texts))
+            label.setVisible(True)
+        else:
+            label.setText("")
+            label.setVisible(False)
+
+    @staticmethod
+    def _cmap_name_from_result(result, spec) -> str:
+        """取实际生效的色表名（去掉离散分箱的 _nbins 后缀）。"""
+        mappable = getattr(result, "mappable", None)
+        cmap_obj = getattr(mappable, "cmap", None)
+        name = str(getattr(cmap_obj, "name", "") or "")
+        if name and spec is not None:
+            try:
+                if getattr(spec, "discrete", False) and not getattr(spec, "log", False):
+                    suffix = "_%d" % int(getattr(spec, "nbins", 0) or 0)
+                    if int(getattr(spec, "nbins", 0) or 0) > 0 and name.endswith(suffix):
+                        name = name[:-len(suffix)]
+            except Exception:                           # noqa: BLE001
+                pass
+        if not name and spec is not None:
+            try:
+                from ..core.colormap import resolve_colormap
+                cm = resolve_colormap(getattr(spec, "cmap", "auto") or "auto",
+                                      table_path=getattr(spec, "table_path", None),
+                                      reverse=bool(getattr(spec, "reverse", False)))
+                name = str(getattr(cm, "name", "") or "")
+            except Exception:                           # noqa: BLE001
+                name = ""
+        return name
+
+    def _current_scale_data(self):
+        """返回当前已渲染的真实 FieldData，供色标面板贴合数据使用。"""
+        if self._last_data is not None:
+            return self._last_data
+        return getattr(self.plot_view, "_data", None)
 
 
     def _on_panel_changed(self) -> None:
@@ -797,6 +1261,10 @@ class MainWindow(QMainWindow):
             if not hasattr(p, "auto_check"):
                 continue
             if key == "fit":
+                # 与面板「贴合数据（1%~99%）」按钮同源，避免被 display_max 劫持
+                if hasattr(p, "_fit_data"):
+                    p._fit_data()
+                    return
                 p.auto_check.setChecked(True)
             elif key == "zero":
                 p.zero_check.setChecked(True)
@@ -1174,16 +1642,35 @@ class MainWindow(QMainWindow):
         from ..core.plot.base import RenderResult
         self.plot_view.finished(RenderResult(fig=fig, ax=ax, spec=spec2,
                                              data=fd, mappable=mesh))
+        self._last_data = fd
         self.hint_label.setText("已显示：%s" % title)
+        self._update_action_states()
 
     # ==================================================================
     # 其他
     # ==================================================================
+    def _sync_panel_toggle_actions(self, side: str, checked: bool) -> None:
+        names = (("act_show_left", "tb_show_left") if side == "left"
+                 else ("act_show_right", "tb_show_right"))
+        for name in names:
+            act = getattr(self, name, None)
+            if act is None or act.isChecked() == bool(checked):
+                continue
+            act.blockSignals(True)
+            try:
+                act.setChecked(bool(checked))
+            finally:
+                act.blockSignals(False)
+
     def _toggle_left(self, checked: bool) -> None:
+        checked = bool(checked)
         self.source_panel.setVisible(checked)
+        self._sync_panel_toggle_actions("left", checked)
 
     def _toggle_right(self, checked: bool) -> None:
+        checked = bool(checked)
         self.controls_host.setVisible(checked)
+        self._sync_panel_toggle_actions("right", checked)
 
     def show_about(self) -> None:
         runtime = {}

@@ -135,6 +135,7 @@ class SourcePanel(QWidget):
         self.ds_list.setMaximumHeight(108)
         self.ds_list.setToolTip("单击切换当前数据集；双击变量列表里的变量即出图")
         self.ds_list.itemClicked.connect(self._on_dataset_clicked)
+        self.ds_list.itemSelectionChanged.connect(self._update_remove_enabled)
         self.ds_list.setStyleSheet(
             "QListWidget{border:1px solid %s;border-radius:5px;background:%s;"
             "font-size:11.5px;}" % (UI["border"], UI["panel"]))
@@ -143,7 +144,9 @@ class SourcePanel(QWidget):
         row2 = QHBoxLayout()
         row2.setSpacing(5)
         self.btn_remove = QPushButton("移除选中")
+        self.btn_remove.setToolTip("移除数据集列表中已选中的文件（需先选中）")
         self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_remove.setEnabled(False)
         row2.addWidget(self.btn_remove)
         self.btn_clear_ds = QPushButton("清空")
         self.btn_clear_ds.clicked.connect(lambda: self.datasetsRemoved.emit([]))
@@ -162,7 +165,8 @@ class SourcePanel(QWidget):
         self.tree.setHeaderHidden(True)
         self.tree.setAlternatingRowColors(False)
         self.tree.setIndentation(12)
-        self.tree.setUniformRowHeights(True)
+        # 变量项为两行文本（变量名 + 名称/形状），统一行高会把第二行裁掉
+        self.tree.setUniformRowHeights(False)
         self.tree.itemSelectionChanged.connect(self._on_selection)
         self.tree.itemDoubleClicked.connect(self._on_double_click)
         self.tree.setStyleSheet(
@@ -208,6 +212,7 @@ class SourcePanel(QWidget):
             self.ds_hint.setText("再加几个就能做时序分析")
         else:
             self.ds_hint.setText("已可批量分析")
+        self._update_remove_enabled()
 
     def datasets(self) -> List[str]:
         return list(self._datasets)
@@ -220,11 +225,16 @@ class SourcePanel(QWidget):
         if 0 <= row < len(self._datasets):
             self.datasetActivated.emit(self._datasets[row])
 
+    def _update_remove_enabled(self) -> None:
+        """没有选中项时禁用「移除选中」，避免误触清空全部。"""
+        self.btn_remove.setEnabled(bool(self.ds_list.selectedItems()))
+
     def _remove_selected(self) -> None:
         rows = sorted({self.ds_list.row(i) for i in self.ds_list.selectedItems()},
                       reverse=True)
         if not rows:
-            self.datasetsRemoved.emit([] if not self._datasets else [])
+            # 无选中项时什么都不做，绝不发出空列表（空列表语义是清空全部）
+            self._update_remove_enabled()
             return
         # 全部选中 = 清空
         if len(rows) == len(self._datasets):
