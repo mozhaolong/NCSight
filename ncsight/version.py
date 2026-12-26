@@ -15,7 +15,7 @@ NCSight 版本信息的唯一来源（single source of truth）。
 __version__ = "0.7.5"
 
 # 发布阶段：dev / alpha / beta / rc / stable
-__stage__ = "dev"
+__stage__ = "stable"
 
 __release_date__ = "2026-12-26"
 
