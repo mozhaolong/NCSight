@@ -23,6 +23,10 @@ from .plot.base import PlotSpec, render
 from .reader import NcSource
 
 
+class AnimationCancelledError(RuntimeError):
+    """动画渲染被 on_cancel 回调取消。"""
+
+
 def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
 
@@ -63,6 +67,12 @@ def animate(spec: PlotSpec, source: NcSource, dim: str = "time",
     if dim not in vi.dims:
         raise ValueError("变量 %s 没有维度 %s（可选：%s）"
                          % (spec.variable, dim, ", ".join(vi.dims)))
+    if vi.ndim >= 2 and dim in vi.dims[-2:]:
+        raise ValueError(
+            "维度 %s 是空间绘图维（最后两维为 %s），沿它做动画只会得到重复/错位帧；"
+            "可动画的维度为：%s"
+            % (dim, ", ".join(vi.dims[-2:]),
+               ", ".join(vi.dims[:-2]) or "无（该变量不足 3 维）"))
 
     axis = list(vi.dims).index(dim)
     total = vi.shape[axis]
@@ -84,48 +94,61 @@ def animate(spec: PlotSpec, source: NcSource, dim: str = "time",
 
     first = True
     fig = None
-    rendered: List = []
-
-    for i, idx in enumerate(frames):
-        if on_cancel is not None and on_cancel():
-            break
-        sel = dict(spec.select)
-        sel[dim] = int(idx)
-        frame_spec = spec.clone(select=sel, outfile=None)
-        if frame_spec.title is None:
-            frame_spec.title = "%s=%s" % (dim, _fmt(coord[idx]))
-        else:
-            frame_spec.title = "%s  %s=%s" % (spec.title, dim, _fmt(coord[idx]))
-
-        if first:
-            res = render(frame_spec, source, fig=None, ax=None)
-            fig = res.fig
-            _ensure_agg(fig)
-            first = False
-        else:
-            # 复用同一 Figure：清空整张图（连带上一帧的色标 axes 一起清掉），避免色标叠堆
-            fig.clear()
-            res = render(frame_spec, source, fig=fig, ax=None)
-            _ensure_agg(fig)
-
-        fig.canvas.draw()
-        rendered.append(_grab(fig))
-        if progress:
-            progress(i + 1, len(frames))
-
-    if not rendered:
-        raise RuntimeError("没有渲染出任何帧")
-
-    if fmt == ".gif":
-        _write_gif(rendered, out_path, fps)
-    else:
-        _write_mp4(rendered, out_path, fps)
+    rendered: List[np.ndarray] = []
+    actual_path = out_path
 
     try:
-        plt.close(fig)
-    except Exception:                                   # noqa: BLE001
-        pass
-    return out_path
+        for i, idx in enumerate(frames):
+            if on_cancel is not None and on_cancel():
+                raise AnimationCancelledError(
+                    "动画渲染已取消（已渲染 %d / %d 帧）"
+                    % (len(rendered), len(frames)))
+            sel = dict(spec.select)
+            sel[dim] = int(idx)
+            frame_spec = spec.clone(select=sel, outfile=None)
+            if frame_spec.title is None:
+                frame_spec.title = "%s=%s" % (dim, _fmt(coord[idx]))
+            else:
+                frame_spec.title = "%s  %s=%s" % (spec.title, dim,
+                                                  _fmt(coord[idx]))
+
+            if first:
+                res = render(frame_spec, source, fig=None, ax=None)
+                fig = res.fig
+                _ensure_agg(fig)
+                first = False
+            else:
+                # 复用同一 Figure：清空整张图（连带上一帧的色标 axes 一起清掉），避免色标叠堆
+                fig.clear()
+                res = render(frame_spec, source, fig=fig, ax=None)
+                _ensure_agg(fig)
+
+            if on_cancel is not None and on_cancel():
+                raise AnimationCancelledError(
+                    "动画渲染已取消（已渲染 %d / %d 帧）"
+                    % (len(rendered), len(frames)))
+            fig.canvas.draw()
+            rendered.append(_grab(fig))
+            if progress:
+                progress(i + 1, len(frames))
+
+        if not rendered:
+            raise RuntimeError("没有渲染出任何帧")
+
+        if fmt == ".gif":
+            actual_path = _write_gif(rendered, out_path, fps)
+        else:
+            # 真实返回路径：ffmpeg 不可用或编码失败时可能降级为 .gif
+            actual_path = _write_mp4(rendered, out_path, fps)
+        # 及时释放帧数组，降低内存峰值
+        rendered.clear()
+        return actual_path
+    finally:
+        if fig is not None:
+            try:
+                plt.close(fig)
+            except Exception:                           # noqa: BLE001
+                pass
 
 
 def _ensure_agg(fig) -> None:
@@ -142,22 +165,24 @@ def _grab(fig) -> np.ndarray:
     return buf[:, :, :3].copy()
 
 
-def _write_gif(frames: List[np.ndarray], path: str, fps: int) -> None:
+def _write_gif(frames: List[np.ndarray], path: str, fps: int) -> str:
     from PIL import Image
     imgs = [Image.fromarray(f) for f in frames]
     imgs[0].save(path, save_all=True, append_images=imgs[1:],
                  duration=int(1000 / max(1, fps)), loop=0, optimize=True)
+    return path
 
 
-def _write_mp4(frames: List[np.ndarray], path: str, fps: int) -> None:
-    """优先用 ffmpeg 命令行（比 matplotlib 的 writer 更可靠）。"""
+def _write_mp4(frames: List[np.ndarray], path: str, fps: int) -> str:
+    """优先用 ffmpeg 命令行；失败时降级 GIF 并返回真实写入路径。"""
     import subprocess
     h, w = frames[0].shape[:2]
     # yuv420p 要求宽高均为偶数
     even_h, even_w = h - (h % 2), w - (w % 2)
     if even_h < 2 or even_w < 2:
-        _write_gif(frames, os.path.splitext(path)[0] + ".gif", fps)
-        return
+        gif_path = os.path.splitext(path)[0] + ".gif"
+        _write_gif(frames, gif_path, fps)
+        return gif_path
     if even_h != h or even_w != w:
         frames = [f[:even_h, :even_w] for f in frames]
         h, w = even_h, even_w
@@ -178,9 +203,12 @@ def _write_mp4(frames: List[np.ndarray], path: str, fps: int) -> None:
         ok = proc.returncode == 0 and os.path.exists(path)
     except (OSError, BrokenPipeError):
         ok = False
-    if not ok:
-        # ffmpeg 不可用或编码失败 → 降级为 GIF
-        _write_gif(frames, os.path.splitext(path)[0] + ".gif", fps)
+    if ok:
+        return path
+    # ffmpeg 不可用或编码失败 → 降级为 GIF，并返回实际 .gif 路径
+    gif_path = os.path.splitext(path)[0] + ".gif"
+    _write_gif(frames, gif_path, fps)
+    return gif_path
 
 
 def _fmt(v) -> str:
