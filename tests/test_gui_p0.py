@@ -89,6 +89,11 @@ def multi_nc(tmp_path) -> str:
         temp.units = "degree_C"
         temp[:] = np.full((4, 8, 12), 15.0, dtype="f4")
 
+        chl = ds.createVariable("chl", "f4", ("time", "lat", "lon"))
+        chl.long_name = "Chlorophyll Concentration"
+        chl.units = "mg m-3"
+        chl[:] = np.full((4, 8, 12), 0.2, dtype="f4")
+
         sst2d = ds.createVariable("sst2d", "f4", ("lat", "lon"))
         sst2d.long_name = "2D SST"
         sst2d.units = "degree_C"
@@ -115,6 +120,9 @@ class TestPresetBar:
                 assert tip == PRESET_DESCRIPTIONS.get(combo.itemData(i), tip)
 
     def test_应用预设保留当前变量与兼容切片(self, win, multi_nc):
+        from ncsight.core.plot.base import PlotSpec
+        from ncsight.presets import save_preset
+
         win.open_dataset(multi_nc)
         win._render_timer.stop()
         win._spec.variable = "sst"
@@ -128,10 +136,35 @@ class TestPresetBar:
         assert win._spec.cmap == "thermal"
         assert win._spec.projection == "PlateCarree"
         assert win._spec.bbox == [100.0, 170.0, -5.0, 45.0]
-        # 匹配当前变量时保留预设色标标题
-        assert win._spec.colorbar_label == "SST [degree_C]"
+        # T3 已清理预设中硬编码 SST 标题（null），应用后保持自动适配变量
+        assert win._spec.colorbar_label is None
 
-        # 切到非 SST 变量再套预设：硬编码 SST 标题必须被清掉，当前离线变量保留
+        # 构造临时预设含硬编码 SST 标签，验证匹配 sst 保留、不匹配 chl 清空
+        save_preset(
+            "测试_硬编码SST标签",
+            PlotSpec(variable="", kind="map", cmap="thermal",
+                     colorbar_label="SST [degree_C]",
+                     projection="Mercator"))
+        win._refresh_presets()
+
+        win._spec.variable = "sst"
+        win._spec.select = {"time": 2}
+        win.apply_preset("测试_硬编码SST标签")
+        win._render_timer.stop()
+        assert win._spec.variable == "sst"
+        assert win._spec.select.get("time") == 2
+        assert win._spec.colorbar_label == "SST [degree_C]"
+        assert win._spec.projection == "Mercator"
+
+        win._spec.variable = "chl"
+        win._spec.select = {"time": 1}
+        win.apply_preset("测试_硬编码SST标签")
+        win._render_timer.stop()
+        assert win._spec.variable == "chl"
+        assert win._spec.select.get("time") == 1
+        assert win._spec.colorbar_label is None
+
+        # 其他预设（已无硬编码标签）套用到不同变量也保持自动标题
         win._spec.variable = "temp"
         win._spec.select = {"time": 1}
         win.apply_preset("距平图_居中于零")
