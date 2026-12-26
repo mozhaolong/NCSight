@@ -16,6 +16,13 @@
 
 ## [Unreleased]
 
+### 计划中
+- （待补充）
+
+---
+
+## [0.7.5] - 2026-12-26
+
 ### 新增
 - Phase 1（方案 A）新增能力：
   - **engineering 项目治理骨架**：新增 `docs/README.md`、`CHANGELOG.md`、`docs/` 与 `docs/phase1-sst-and-p0-fixes.md`，明确范围冻结、真相源、验证门与归档约定
@@ -394,7 +401,7 @@ M1 · 最小可用内核与命令行：打通「读 nc → 出图 → 存文件�
 
 ---
 
-[Unreleased]: https://github.com/mozhaolong/NCSight/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/mozhaolong/NCSight/compare/v0.7.5...HEAD
 [0.7.4]: https://github.com/mozhaolong/NCSight/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/mozhaolong/NCSight/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/mozhaolong/NCSight/compare/v0.7.1...v0.7.2
