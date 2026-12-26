@@ -234,6 +234,20 @@ class TestImshowFastLane:
         finally:
             plt.close(res.fig)
 
+    def test_imshow兼容MaskedArray掩膜缺测(self):
+        fd = _make_grid_fd(ny=8, nx=12)
+        masked = np.ma.array(fd.values, mask=False)
+        masked.mask[2, 3] = True
+        fd.values = masked
+        res = self._render(fd)
+        try:
+            assert len(res.ax.images) >= 1
+            arr = np.asarray(res.ax.images[0].get_array(), dtype="float64")
+            assert np.isnan(arr[2, 3]), "掩膜缺测应转为 NaN"
+            assert np.isfinite(arr[0, 0])
+        finally:
+            plt.close(res.fig)
+
 
 # ----------------------------------------------------------------------
 # 3. FieldCache
@@ -416,9 +430,111 @@ class TestRenderContract:
         finally:
             plt.close(res.fig)
 
+    def test_FieldData带quality_var显式写入警告不静默(self):
+        fd = _make_grid_fd(ny=10, nx=20)
+        spec = PlotSpec(variable="sst", kind="map", preset="single",
+                        quality_var="qual_sst", quality_accept="0:1")
+        res = render(spec, fd)
+        try:
+            assert res.warnings, "FieldData 直通遇 quality_var 不得静默跳过"
+            assert any(("qual_sst" in w and "质量变量" in w)
+                       for w in res.warnings), res.warnings
+            assert len(res.ax.images) >= 1
+        finally:
+            plt.close(res.fig)
+
+    def test_mask缓存键纳入shapefile变化(self, tmp_path):
+        shp = tmp_path / "mask.shp"
+        shp.write_bytes(b"abc")
+        spec = PlotSpec(variable="sst", mask_shapefile=str(shp))
+        k1 = map_plot_mod._mask_cache_key(spec)
+        shp.write_bytes(b"abcdefghij")
+        k2 = map_plot_mod._mask_cache_key(spec)
+        assert k1[2] == str(shp)
+        assert k1[3] != k2[3], "shapefile 内容/大小变化应改变缓存键"
+
 
 # ----------------------------------------------------------------------
-# 5. 时序多图排版防重叠
+# 5. 屏幕预览与全分辨率导出范围严格一致
+# ----------------------------------------------------------------------
+class TestRangeConsistency:
+    @pytest.mark.parametrize("fit_data", [False, True])
+    def test_冷启动缓存命中与全分辨率导出范围一致(self, source, fit_data):
+        spec_full = PlotSpec(variable="sst", kind="map", preset="single",
+                             cmap="thermal", screen_cells=0,
+                             fit_data=fit_data)
+        res_full = render(spec_full, source)
+        try:
+            full_range = (float(res_full.mappable.norm.vmin),
+                          float(res_full.mappable.norm.vmax))
+            full_size = res_full.data.values.size
+        finally:
+            plt.close(res_full.fig)
+
+        clear_field_cache()
+        spec_screen = PlotSpec(variable="sst", kind="map", preset="single",
+                               cmap="thermal", screen_cells=200,
+                               fit_data=fit_data)
+        res_screen = render(spec_screen, source)
+        try:
+            screen_range = (float(res_screen.mappable.norm.vmin),
+                            float(res_screen.mappable.norm.vmax))
+            assert res_screen.data.values.size < full_size, "应实际触发屏幕降采样"
+        finally:
+            plt.close(res_screen.fig)
+        assert screen_range == pytest.approx(full_range, rel=0.0, abs=1e-12)
+
+        # 缓存命中后仅改色表/标题，范围仍须与全分辨率导出一致
+        spec_hit = PlotSpec(variable="sst", kind="map", preset="single",
+                            cmap="magma", screen_cells=200,
+                            fit_data=fit_data, title="缓存命中改色表")
+        res_hit = render(spec_hit, source)
+        try:
+            hit_range = (float(res_hit.mappable.norm.vmin),
+                         float(res_hit.mappable.norm.vmax))
+        finally:
+            plt.close(res_hit.fig)
+        assert hit_range == pytest.approx(full_range, rel=0.0, abs=1e-12)
+        assert cache_stats()["hits"] >= 1
+
+    @pytest.mark.parametrize("fit_data", [False, True])
+    def test_FieldData直通屏幕与全分辨率范围一致(self, fit_data):
+        rng = np.random.default_rng(7)
+        ny, nx = 40, 80
+        vals = rng.normal(20.0, 4.0, size=(ny, nx))
+        vals[rng.random((ny, nx)) < 0.25] = np.nan
+        fd = FieldData(
+            "sst", vals,
+            x=np.linspace(-170.0, 170.0, nx),
+            y=np.linspace(80.0, -80.0, ny),
+            x_name="lon", y_name="lat",
+            x_role=AxisRole.LON, y_role=AxisRole.LAT,
+            long_name="Sea Surface Temperature", units="degree_C",
+            attrs={"display_min": -2.0, "display_max": 45.0},
+        )
+
+        def _range(screen_cells):
+            spec = PlotSpec(variable="sst", kind="map", preset="single",
+                            cmap="thermal", screen_cells=screen_cells,
+                            fit_data=fit_data)
+            res = render(spec, fd)
+            try:
+                assert len(res.ax.images) >= 1
+                return (float(res.mappable.norm.vmin),
+                        float(res.mappable.norm.vmax),
+                        res.data.values.size)
+            finally:
+                plt.close(res.fig)
+
+        full_lo, full_hi, full_size = _range(0)
+        scr_lo, scr_hi, scr_size = _range(200)
+        assert scr_size < full_size, "FieldData 路径应实际触发降采样"
+        assert (scr_lo, scr_hi) == pytest.approx((full_lo, full_hi),
+                                                 rel=0.0, abs=1e-12)
+
+
+# ----------------------------------------------------------------------
+# 6. 时序多图排版防重叠
 # ----------------------------------------------------------------------
 class TestSeriesLayout:
     def test_短标签美化单位并两行折行(self):

@@ -31,9 +31,9 @@ from ..overlay import (add_land_ocean_polys, add_overlays_plain,
                        resolve_resolution)
 from ..reader import FieldData
 from .base import (PlotSpec, RenderResult, apply_labels, attach_colorbar,
-                   check_cancel, format_caption, get_palette_array,
-                   make_cmap_norm, make_figure, prepare_field,
-                   stats_annotation)
+                   check_cancel, compute_field_stats, format_caption,
+                   get_palette_array, make_cmap_norm, make_figure,
+                   prepare_field, stats_annotation)
 
 
 def _add_warning(warnings: Optional[List[str]], msg: str) -> None:
@@ -154,12 +154,27 @@ def _get_palette_cached(source, warnings: Optional[List[str]] = None):
 
 
 def _mask_cache_key(spec: PlotSpec):
-    """构造与掩膜配置对应的稳定缓存键片段。"""
+    """构造与掩膜配置对应的稳定缓存键片段（含 shapefile 文件 stat）。"""
     ov = getattr(spec, "overlays", None)
+    shapefile_key = None
+    if spec.mask_shapefile:
+        shp = str(spec.mask_shapefile)
+        try:
+            ap = os.path.abspath(shp)
+            st = os.stat(ap)
+            shapefile_key = (
+                ap,
+                int(getattr(st, "st_mtime_ns",
+                            int(st.st_mtime * 1_000_000_000))),
+                int(st.st_size),
+            )
+        except OSError:
+            shapefile_key = (shp, 0, 0)
     return (
         bool(spec.mask_land),
         spec.mask_polygon,
         spec.mask_shapefile,
+        shapefile_key,
         spec.mask_range,
         spec.quality_var,
         spec.quality_accept,
@@ -196,13 +211,20 @@ def _apply_data_masks(fd, spec: PlotSpec, source=None,
     if not need:
         return fd
     from .. import mask as _mask
-    if spec.quality_var and source is not None:
-        try:
-            fd = _mask.quality_mask(fd, spec.quality_var, spec.quality_accept,
-                                    source=source, bbox=spec.bbox)
-        except Exception as exc:                        # noqa: BLE001
-            _add_warning(warnings, "质量掩膜（%s）应用失败，已跳过：%s: %s"
-                         % (spec.quality_var, type(exc).__name__, exc))
+    if spec.quality_var:
+        if source is None:
+            _add_warning(
+                warnings,
+                "当前为内存派生/合成场，未在渲染阶段读取质量变量 %s"
+                "（请在合成/生成阶段完成质量过滤）" % spec.quality_var)
+        else:
+            try:
+                fd = _mask.quality_mask(fd, spec.quality_var,
+                                        spec.quality_accept,
+                                        source=source, bbox=spec.bbox)
+            except Exception as exc:                    # noqa: BLE001
+                _add_warning(warnings, "质量掩膜（%s）应用失败，已跳过：%s: %s"
+                             % (spec.quality_var, type(exc).__name__, exc))
     if spec.mask_land:
         try:
             res = resolve_resolution(spec.overlays.resolution, spec.bbox,
@@ -262,6 +284,7 @@ def render(spec: PlotSpec, source,
     screen_limit = int(spec.screen_cells or 0)
     is_field_source = isinstance(source, FieldData)
     fd = None
+    precomputed_stats = None
 
     if is_field_source:
         fd = source
@@ -272,6 +295,8 @@ def render(spec: PlotSpec, source,
         fd = _apply_data_masks(fd, spec, None, warnings=warnings)
         _progress(progress, 2, total_steps, "准备渲染数据…")
         check_cancel(on_cancel)
+        # ★ 在屏幕降采样之前统计未降采样掩膜场，保证范围与全分辨率导出一致
+        precomputed_stats = compute_field_stats(fd.values)
         fd = prepare_field(fd, spec)
     else:
         cache_key = None
@@ -286,9 +311,16 @@ def render(spec: PlotSpec, source,
                     mask_key=_mask_cache_key(spec))
             except Exception:                           # noqa: BLE001
                 cache_key = None
-        cached = FIELD_CACHE.get(cache_key) if cache_key is not None else None
+        cached = None
+        cached_meta = {}
+        if cache_key is not None:
+            cached, cached_meta = FIELD_CACHE.get_entry(cache_key)
         if cached is not None:
             fd = cached
+            precomputed_stats = (cached_meta or {}).get("range_stats")
+            if precomputed_stats is None:
+                # 兼容无元信息旧条目：退化为从缓存场重新统计
+                precomputed_stats = compute_field_stats(fd.values)
             _progress(progress, 1, total_steps,
                       "命中缓存（跳过读盘与降采样）")
             _progress(progress, 2, total_steps, "准备渲染数据…")
@@ -315,12 +347,16 @@ def render(spec: PlotSpec, source,
             fd = _apply_data_masks(fd, spec, source, warnings=warnings)
             _progress(progress, 2, total_steps, "准备渲染数据…")
             check_cancel(on_cancel)
+            # ★ 在 prepare_field 降采样之前，对未降采样的已掩膜场计算稳健统计，
+            #   随缓存条目保存，确保冷启动/缓存命中/全分辨率导出范围严格一致。
+            precomputed_stats = compute_field_stats(fd.values)
             # 读盘、掩膜后的屏幕预算聚合统一在此完成并写入缓存
             fd = prepare_field(fd, spec)
             # 仅在读盘/掩膜阶段无降级告警时写入缓存，避免吞掉诊断信息
             if cache_key is not None and not warnings:
                 try:
-                    FIELD_CACHE.put(cache_key, fd)
+                    FIELD_CACHE.put(cache_key, fd,
+                                    meta={"range_stats": precomputed_stats})
                 except Exception as exc:                # noqa: BLE001
                     _add_warning(warnings, "场数据缓存写入失败，已跳过：%s: %s"
                                  % (type(exc).__name__, exc))
@@ -336,8 +372,9 @@ def render(spec: PlotSpec, source,
         return line_plot.render(spec, source, fig=fig, ax=ax)
 
     palette = _get_palette_cached(source, warnings)
-    cmap, norm, (vmin, vmax) = make_cmap_norm(fd, spec, palette,
-                                              warnings=warnings)
+    cmap, norm, (vmin, vmax) = make_cmap_norm(
+        fd, spec, palette, warnings=warnings,
+        precomputed_stats=precomputed_stats)
     # 说明：fd 已完成屏幕预算聚合（缓存项也直接是聚合后的场），无需再降采样。
 
     geo = fd.x_role is AxisRole.LON or fd.y_role is AxisRole.LAT
@@ -461,9 +498,9 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
         try:
             xs_u = np.asarray(fd.x, dtype="float64")
             ys_u = np.asarray(fd.y, dtype="float64")
-            # 直接使用原始 ndarray（NaN 由 Normalize 自动视为 bad），
-            # 避免对全分辨率场再做 masked_invalid 全量复制
-            vals_u = np.asarray(fd.values)
+            # 用 masked fill + 显式 float64 安全兼容 MaskedArray，NaN 由 Normalize 视为 bad
+            vals_u = np.asarray(np.ma.filled(fd.values, np.nan),
+                                dtype="float64")
             x_min, x_max = float(np.min(xs_u)), float(np.max(xs_u))
             y_min, y_max = float(np.min(ys_u)), float(np.max(ys_u))
             dx = abs(float(xs_u[-1]) - float(xs_u[0])) / float(xs_u.size - 1)

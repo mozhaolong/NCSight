@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 from collections import OrderedDict
@@ -189,7 +190,7 @@ class FieldCache:
     def __init__(self, max_entries: int = DEFAULT_MAX_ENTRIES,
                  max_bytes: int = DEFAULT_MAX_BYTES):
         self._lock = threading.RLock()
-        self._entries: "OrderedDict[Any, Tuple[Any, int]]" = OrderedDict()
+        self._entries: "OrderedDict[Any, Tuple[Any, int, Dict[str, Any]]]" = OrderedDict()
         self._bytes = 0
         self._hits = 0
         self._misses = 0
@@ -205,23 +206,29 @@ class FieldCache:
     def max_bytes(self) -> int:
         return self._max_bytes
 
-    def get(self, key: Any) -> Optional[Any]:
-        """命中返回数据副本/只读视图并刷新 LRU 次序；未命中返回 None。"""
+    def get_entry(self, key: Any) -> Tuple[Optional[Any], Dict[str, Any]]:
+        """命中返回 `(数据副本/只读视图, 附加元信息)`；未命中返回 `(None, {})`。"""
         with self._lock:
             item = self._entries.get(key)
             if item is None:
                 self._misses += 1
-                return None
+                return None, {}
             self._entries.move_to_end(key)
             self._hits += 1
-            stored, nbytes = item
+            stored, nbytes, meta = item
         # 在锁外构造返回对象：大数组返回只读视图（零拷贝），小数组返回可写副本
-        if nbytes > COPY_ISOLATION_LIMIT:
-            return _readonly_view(stored)
-        return _clone_value(stored)
+        value = (_readonly_view(stored) if nbytes > COPY_ISOLATION_LIMIT
+                 else _clone_value(stored))
+        return value, copy.deepcopy(meta or {})
 
-    def put(self, key: Any, value: Any) -> None:
-        """写入缓存项（存储独立副本），超出条目或字节上限时驱逐最旧项。"""
+    def get(self, key: Any) -> Optional[Any]:
+        """命中返回数据副本/只读视图并刷新 LRU 次序；未命中返回 None。"""
+        value, _meta = self.get_entry(key)
+        return value
+
+    def put(self, key: Any, value: Any,
+            meta: Optional[Dict[str, Any]] = None) -> None:
+        """写入缓存项（存储独立副本与附加元信息），超出上限时驱逐最旧项。"""
         if value is None:
             return
         stored = _clone_value(value)
@@ -229,16 +236,17 @@ class FieldCache:
         if self._max_bytes > 0 and nbytes > self._max_bytes:
             # 单个场本身超过总上限：不存入，避免刚写入就驱逐或挤掉其他缓存
             return
+        stored_meta = copy.deepcopy(dict(meta or {}))
         with self._lock:
             old = self._entries.pop(key, None)
             if old is not None:
                 self._bytes -= int(old[1])
-            self._entries[key] = (stored, nbytes)
+            self._entries[key] = (stored, nbytes, stored_meta)
             self._bytes += nbytes
             while self._entries and (
                     len(self._entries) > self._max_entries
                     or (self._max_bytes > 0 and self._bytes > self._max_bytes)):
-                _k, (_v, evicted_bytes) = self._entries.popitem(last=False)
+                _k, (_v, evicted_bytes, _m) = self._entries.popitem(last=False)
                 self._bytes -= int(evicted_bytes)
                 self._evictions += 1
 

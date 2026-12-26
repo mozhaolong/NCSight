@@ -420,20 +420,63 @@ def recommend_colormap(var_info, spec: PlotSpec) -> str:
     return "auto"
 
 
+def compute_field_stats(values) -> Dict[str, Any]:
+    """
+    在屏幕降采样前计算场值的稳健统计量。
+
+    返回 `{vmin_raw, vmax_raw, p1, p99, n_valid}`；兼容普通 ndarray 与
+    `MaskedArray`（被掩膜元素按缺测处理）。
+    """
+    try:
+        arr = np.ma.filled(np.ma.asarray(values, dtype="float64"), np.nan)
+    except Exception:                                   # noqa: BLE001
+        arr = np.asarray(values, dtype="float64")
+    vals = np.asarray(arr, dtype="float64").ravel()
+    vals = vals[np.isfinite(vals)]
+    n = int(vals.size)
+    if n <= 0:
+        return {"vmin_raw": None, "vmax_raw": None, "p1": None,
+                "p99": None, "n_valid": 0}
+    return {
+        "vmin_raw": float(np.min(vals)),
+        "vmax_raw": float(np.max(vals)),
+        "p1": float(np.percentile(vals, 1)),
+        "p99": float(np.percentile(vals, 99)),
+        "n_valid": n,
+    }
+
+
 def compute_range(data: FieldData, spec: PlotSpec,
-                  warnings: Optional[List[str]] = None) -> Tuple[float, float]:
+                  warnings: Optional[List[str]] = None,
+                  precomputed_stats: Optional[Dict[str, Any]] = None
+                  ) -> Tuple[float, float]:
     """决定色标范围：用户指定 > 数据自带建议（异常偏宽时自动收敛）> 稳健分位数。"""
     vmin, vmax = spec.vmin, spec.vmax
     if vmin is not None and vmax is not None:
         return float(vmin), float(vmax)
 
     from ..detect import detect_suggested_range
-    vals = np.asarray(data.values, dtype="float64").ravel()
-    vals = vals[np.isfinite(vals)]
-    n = int(vals.size)
+    n = 0
     p1 = p99 = None
-    if n > 0:
-        p1, p99 = float(np.percentile(vals, 1)), float(np.percentile(vals, 99))
+    if precomputed_stats is not None:
+        try:
+            n = int(precomputed_stats.get(
+                "n_valid", precomputed_stats.get("n", 0)) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        p1 = precomputed_stats.get("p1")
+        p99 = precomputed_stats.get("p99")
+        if p1 is not None and p99 is not None:
+            p1, p99 = float(p1), float(p99)
+        elif n > 0:
+            # 元信息不完整时回退到从当前场重新统计，绝不静默用错范围
+            st = compute_field_stats(data.values)
+            p1, p99 = st.get("p1"), st.get("p99")
+            n = int(st.get("n_valid", 0) or 0)
+    if precomputed_stats is None or (n > 0 and (p1 is None or p99 is None)):
+        st = compute_field_stats(data.values)
+        p1, p99 = st.get("p1"), st.get("p99")
+        n = int(st.get("n_valid", 0) or 0)
 
     def _robust() -> Tuple[float, float]:
         if p1 is None or p99 is None:
@@ -519,9 +562,11 @@ def compute_range(data: FieldData, spec: PlotSpec,
 
 
 def make_cmap_norm(data: FieldData, spec: PlotSpec,
-                   palette_array=None, warnings: Optional[List[str]] = None
+                   palette_array=None, warnings: Optional[List[str]] = None,
+                   precomputed_stats: Optional[Dict[str, Any]] = None
                    ) -> Tuple[Any, Any, Tuple[float, float]]:
-    vmin, vmax = compute_range(data, spec, warnings=warnings)
+    vmin, vmax = compute_range(data, spec, warnings=warnings,
+                               precomputed_stats=precomputed_stats)
     cmap_name = recommend_colormap(data, spec)
     base = resolve_colormap(cmap_name,
                             palette_array=palette_array,
