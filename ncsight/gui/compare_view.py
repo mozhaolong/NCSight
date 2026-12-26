@@ -10,7 +10,7 @@
 
 两幅对齐的 Figure 由 ``FigureCanvasAgg`` 离屏抓成 QPixmap，再交给
 ``QPainter`` 做像素级合成：鼠标拖动只改 ``split_ratio`` 并重绘控件，
-绝不触发 matplotlib 重跑。所有渲染逻辑与主窗口解耦，供 Wave 2 直接集成。
+绝不触发 matplotlib 重跑。所有渲染逻辑与主窗口解耦，供主窗口直接集成。
 """
 
 from __future__ import annotations

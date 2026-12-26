@@ -121,7 +121,7 @@ hiddenimports = [
     # 数据
     "netCDF4", "cftime",
     # 科学计算（只用到 ndimage / interpolate / spatial）
-    "scipy", "scipy.ndimage", "scipy.interpolate", "scipy.spatial",
+    "scipy", "scipy.ndimage", "scipy.interpolate", "scipy.spatial", "scipy.stats",
     # 其他
     "yaml", "PIL", "PIL.Image", "numpy", "encodings.idna",
     "cmocean", "cmcrameri", "cmcrameri.cm",
@@ -130,7 +130,7 @@ hiddenimports = [
 # ----------------------------------------------------------------------
 # 3) 排除不需要的东西
 # ----------------------------------------------------------------------
-# 背景：这台机器的 conda 环境（ncsight-env）里装了整套机器学习栈。
+# 背景：日常开发用的 conda 环境里可能装有整套机器学习栈。
 # PyInstaller 顺着依赖图会把 torch / opencv / spacy / transformers /
 # sklearn / fastai 之类全部扫进来 —— 实测光是分析阶段就跑了 10 分钟还没完，
 # 打出来的包也会膨胀到几个 GB，而这些**一行都用不到**。

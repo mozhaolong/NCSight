@@ -193,7 +193,7 @@ def friendly_error_message(exc_or_text, log_path: Optional[str] = None
             "详细日志已写入崩溃日志，请检查数据文件与参数后重试；若持续失败请反馈。")
 
 
-#: 通用取消异常判定（兼容尚未合入的 P2-T1 RenderCancelledError）
+#: 通用取消异常判定（兼容渲染取消异常 RenderCancelledError）
 def is_cancel_error(exc: BaseException) -> bool:
     try:
         for cls in type(exc).__mro__:

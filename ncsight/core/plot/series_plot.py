@@ -147,7 +147,7 @@ def _is_datetime_like(x) -> bool:
 
 
 # ----------------------------------------------------------------------
-# 载入序列：inspect 兼容透传 P2-T2 新增参数
+# 载入序列：inspect 兼容透传时序过滤与导出相关新增参数
 # ----------------------------------------------------------------------
 def _load_series(spec: PlotSpec, source, progress=None, n_ind: int = 0,
                  total_progress: Optional[int] = None,

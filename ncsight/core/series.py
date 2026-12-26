@@ -21,7 +21,7 @@
 
 产出 `TimeSeries`（时间 + 值 + 单位 + 元信息），后续所有指标都作用在它上面。
 
-工业化扩展（Phase 2）：
+工业化时序扩展：
   * 逐文件质量标记过滤（如 qual_sst ∈ 0:1）；
   * 逐时次有效像元覆盖率 `valid_fraction` 与低覆盖跳过阈值；
   * 多进程并行抽取（Windows spawn 安全：worker 为模块顶层可 pickle 函数）；

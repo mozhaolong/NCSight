@@ -8,13 +8,15 @@
     python scripts/build_exe.py --sample x.nc   # 指定自检样本
     python scripts/build_exe.py --no-selftest   # 只打包（产物未通过发布验收门）
     python scripts/build_exe.py --clean         # 先删掉旧的 dist/build
+    python scripts/build_exe.py --installer     # 打包完成后构建 Windows 一键安装程序
 
-它做四件事：
+它做五件事：
   1. 重新生成应用图标 NCSight.ico（图标是用代码画的，不是外部素材）
   2. 调用 PyInstaller 按 ncsight.spec 打包成**目录模式**
      （产出 dist/NCSight/NCSight.exe + _internal/，与 Panoply 的 exe + jars 同构）
   3. 打印产物结构与体积
   4. 拿样本数据跑一次 exe 的离屏自检，确认 Qt 插件、离线底图、出图链路都正常
+  5. 可选：调用 Inno Setup 6 生成 Windows 一键安装程序 NCSight-<版本>-Setup.exe
 
 自检默认不依赖任何本机固定路径：未传入 `--sample` 时会在临时目录现场生成
 一个迷你 netCDF 测试文件，跑完自动清理。每次自检都使用当次独立的临时报告
@@ -44,6 +46,13 @@ BUILD_ENV_PY = os.path.join(ROOT, "packaging", "buildenv", "Scripts", "python.ex
 
 #: 自检报告文件名（与 packaging/gui_entry.py 的 _report 保持一致）
 REPORT_NAME = "selftest_report.txt"
+
+#: Inno Setup 6 编译器常见安装位置（按顺序探测）
+INNO_SEARCH_PATHS = (
+    r"E:\dev-tools\InnoSetup6\ISCC.exe",
+    r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    r"C:\Program Files\Inno Setup 6\ISCC.exe",
+)
 
 
 @dataclass
@@ -132,6 +141,83 @@ def summarize(root: str) -> None:
         print("      python scripts\\make_build_env.py")
         print("      python scripts\\build_exe.py --clean")
         print()
+
+
+def read_version() -> str:
+    """从 ncsight/version.py 读取版本号（唯一来源）。"""
+    candidates = [
+        os.path.join(ROOT, "ncsight", "version.py"),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "ncsight", "version.py"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("__version__"):
+                    parts = line.split("=", 1)
+                    if len(parts) == 2:
+                        return parts[1].strip().strip("\"'")
+    raise RuntimeError("无法读取 ncsight/version.py 中的版本号")
+
+
+def find_inno_compiler() -> str | None:
+    """
+    自动定位 Inno Setup 6 的 ISCC.exe 编译器。
+
+    查找顺序：INNO_ISCC 环境变量 -> PATH -> 常见安装路径。
+    找不到时返回 None。
+    """
+    env_path = os.environ.get("INNO_ISCC", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    on_path = shutil.which("ISCC.exe") or shutil.which("iscc")
+    if on_path:
+        return on_path
+    for candidate in INNO_SEARCH_PATHS:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def build_installer(version: str, dist_dir: str, out_dir: str) -> str:
+    """
+    调用 Inno Setup 6 生成 Windows 一键安装包。
+
+    通过 /DAppVersion、/DSourceDir、/DOutputDir 向 packaging/installer.iss
+    传入版本号、PyInstaller 产物目录与输出目录，返回生成的安装包路径。
+    编译失败或产物缺失 / 为空时抛出 RuntimeError。
+    """
+    compiler = find_inno_compiler()
+    if not compiler:
+        raise RuntimeError(
+            "未找到 Inno Setup 6 编译器 ISCC.exe：请安装 Inno Setup 6，"
+            "或通过 INNO_ISCC 环境变量指定 ISCC.exe 路径"
+        )
+    dist_dir = os.path.abspath(str(dist_dir))
+    out_dir = os.path.abspath(str(out_dir))
+    if not os.path.isdir(dist_dir):
+        raise RuntimeError("打包产物目录不存在：%s" % dist_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    iss_path = os.path.join(ROOT, "packaging", "installer.iss")
+    if not os.path.isfile(iss_path):
+        raise RuntimeError("找不到安装脚本：%s" % iss_path)
+
+    cmd = [
+        compiler,
+        "/DAppVersion=%s" % version,
+        "/DSourceDir=%s" % dist_dir,
+        "/DOutputDir=%s" % out_dir,
+        iss_path,
+    ]
+    rc = run(cmd, cwd=ROOT)
+    exe_path = os.path.join(out_dir, "NCSight-%s-Setup.exe" % version)
+    if rc != 0:
+        raise RuntimeError("Inno Setup 编译失败（退出码 %d）" % rc)
+    if not os.path.isfile(exe_path) or os.path.getsize(exe_path) <= 0:
+        raise RuntimeError("未生成有效的安装包：%s" % exe_path)
+    return exe_path
 
 
 def create_mini_sample_nc(path: str) -> str:
@@ -369,6 +455,8 @@ def main(argv=None) -> int:
                     help="自检用的 nc 样本文件；不传则现场生成迷你测试数据")
     ap.add_argument("--selftest-timeout", type=int, default=600,
                     help="自检超时秒数（默认 600）")
+    ap.add_argument("--installer", action="store_true",
+                    help="打包完成后调用 Inno Setup 6 生成 Windows 一键安装程序")
     args = ap.parse_args(argv)
 
     t_start = time.time()
@@ -439,6 +527,18 @@ def main(argv=None) -> int:
             return 1
         print("\n✓ 自检全部通过（%d 项，报告：%s）" % (result.n_ok, result.report_path))
 
+    # ---- 5) 可选：生成 Windows 一键安装程序 ----
+    if args.installer:
+        print("\n[5/5] 构建 Windows 一键安装程序（Inno Setup 6）")
+        try:
+            installer_path = build_installer(
+                read_version(), APP_OUT, DIST)
+        except (OSError, RuntimeError) as exc:
+            print("\n[ERROR] 构建安装包失败：%s" % exc)
+            return 1
+        print("\n✓ 安装程序已生成：%s（%s）"
+              % (installer_path, human(os.path.getsize(installer_path))))
+
     print("\n" + "=" * 66)
     print("打包完成，用时 %.1f 分钟" % ((time.time() - t_start) / 60.0))
     print("=" * 66)
@@ -449,6 +549,9 @@ def main(argv=None) -> int:
     print("     命令行批量出图用  ncsight-cli.exe")
     print("  3. 注意：_internal 文件夹必须和 exe 放在一起，不能单独移动 exe")
     print("\n可以先把 exe 拖到桌面建个快捷方式，或发送到「开始菜单」。")
+    if args.installer:
+        print("分发安装包：把 dist/NCSight-%s-Setup.exe 发给用户即可一键安装。"
+              % read_version())
     return 0
 
 

@@ -418,7 +418,7 @@ class TestAdvisorFixes:
 
 
 class TestPhase1Integration:
-    """Phase 1 端到端轻量集成测试：预设解析 → 真实渲染链路 → 诊断输出。"""
+    """端到端轻量集成测试：预设解析 → 真实渲染链路 → 诊断输出。"""
 
     def test_区域预设名经resolve_preset_spec渲染成功(self, source):
         from ncsight.presets import resolve_preset_spec

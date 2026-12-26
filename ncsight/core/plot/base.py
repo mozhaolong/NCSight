@@ -116,7 +116,7 @@ class PlotSpec:
     series_point: Optional[Tuple[float, float]] = None
     #: 要计算的科学指标（见 core/indicators.py 的 INDICATOR_CATALOG）
     indicators: List[str] = field(default_factory=list)
-    # ---------- Phase 2 时序工业化 / 空间合成统一契约 ----------
+    # ---------- 时序过滤与空间合成统一契约 ----------
     series_quality_var: Optional[str] = None
     series_quality_accept: str = "0:2"
     series_min_valid_fraction: float = 0.0

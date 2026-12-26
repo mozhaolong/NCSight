@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SST 渲染脱胎换骨回归测试（T2）。
+"""SST 渲染回归测试。
 
 构造带云洞（约 80% NaN）、display_min=-2/display_max=45、实际海温约 -1~31℃、
 内嵌 (3, 256) OBPG 调色板的迷你 VIIRS SST 文件，验证：

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""T3 P0 修复回归测试：数据读取、坐标识别、时序 NaT、批量与 CLI 预设。"""
+"""数据读取、坐标识别、时序 NaT、批量与 CLI 预设回归测试。"""
 
 from __future__ import annotations
 
