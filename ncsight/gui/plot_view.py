@@ -25,7 +25,8 @@ os.environ.setdefault("QT_API", "pyside6")
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QLabel, QMenu, QSizePolicy, QVBoxLayout,
+                               QWidget)
 
 import matplotlib
 matplotlib.use("QtAgg", force=True)
@@ -44,6 +45,8 @@ class PlotView(QWidget):
     coordsChanged = Signal(str)          # 状态栏文字
     regionSelected = Signal(list)        # [lon_min, lon_max, lat_min, lat_max]
     modeChanged = Signal(str)
+    copyImageRequested = Signal()        # 右键菜单：复制图像到剪贴板
+    pinCompareRequested = Signal(str)    # 右键菜单：设为对比图 "A" / "B"
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -56,6 +59,10 @@ class PlotView(QWidget):
         self._pan_origin = None
         self._pan_limits = None
         self._has_plot = False
+        self._last_sample = ""
+        self._loading_active = False
+        self._loading_label = None
+        self._context_menu = None
 
         self._figure = Figure(figsize=(7, 4), dpi=110, facecolor="#ffffff")
         self.canvas = FigureCanvas(self._figure)
@@ -90,7 +97,12 @@ class PlotView(QWidget):
         同步渲染路径用：清空当前 Figure 并返回它。
         （异步渲染不经过这里，见 adopt()。）
         """
-        self._selector = None
+        self._detach_selector()
+        self._data = None
+        self._has_plot = False
+        self._last_sample = ""
+        self._pan_origin = None
+        self._pan_limits = None
         self.figure.clear()
         self.figure.set_facecolor("#ffffff")
         return self.figure
@@ -112,10 +124,44 @@ class PlotView(QWidget):
         self._install_selector(result.ax)
         self._data = result.data
         self._has_plot = True
+        self._last_sample = ""
+        self._apply_cursor()
         self.canvas.draw_idle()
 
     #: 兼容同步渲染路径的旧名字
     finished = adopt
+
+    def _detach_selector(self) -> None:
+        """安全断开并置空 RectangleSelector，避免残留回调引用旧坐标轴。"""
+        sel = self._selector
+        self._selector = None
+        if sel is not None:
+            try:
+                sel.set_active(False)
+            except Exception:                           # noqa: BLE001
+                pass
+            try:
+                sel.disconnect_events()
+            except Exception:                           # noqa: BLE001
+                pass
+            try:
+                sel.set_visible(False)
+            except Exception:                           # noqa: BLE001
+                pass
+
+    def _apply_cursor(self) -> None:
+        """按当前交互模式设置画布光标（重建画布后也必须恢复）。"""
+        cursors = {"pick": Qt.CrossCursor, "zoom": Qt.CrossCursor,
+                   "pan": Qt.OpenHandCursor, "region": Qt.CrossCursor}
+        try:
+            self.canvas.setCursor(cursors.get(self._mode, Qt.ArrowCursor))
+        except Exception:                               # noqa: BLE001
+            pass
+        if self._selector is not None:
+            try:
+                self._selector.set_active(self._mode in ("zoom", "region"))
+            except Exception:                           # noqa: BLE001
+                pass
 
     def _swap_canvas(self, fig) -> None:
         old = self.canvas
@@ -149,19 +195,40 @@ class PlotView(QWidget):
         self.canvas = canvas
         self._figure = fig
         self._selector = None
+        # 新画布默认箭头光标，必须恢复当前交互模式对应光标
+        self._apply_cursor()
+        if self._loading_active:
+            self._position_loading()
 
     def _connect_canvas(self, canvas) -> None:
         canvas.mpl_connect("motion_notify_event", self._on_motion)
         canvas.mpl_connect("button_press_event", self._on_press)
         canvas.mpl_connect("button_release_event", self._on_release)
-        canvas.mpl_connect("axes_leave_event",
-                           lambda _e: self.coordsChanged.emit(""))
+        canvas.mpl_connect("scroll_event", self._on_scroll)
+        canvas.mpl_connect("axes_leave_event", self._on_axes_leave)
+        # 画布右键菜单：Qt 自定义上下文菜单信号
+        try:
+            canvas.setContextMenuPolicy(Qt.CustomContextMenu)
+            canvas.customContextMenuRequested.connect(
+                lambda pos, c=canvas: self._show_context_menu(
+                    c.mapToGlobal(pos), c))
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _on_axes_leave(self, _event) -> None:
+        """鼠标离开坐标轴时清空读数缓存与状态栏。"""
+        self._last_sample = ""
+        self.coordsChanged.emit("")
 
     def clear(self) -> None:
+        self._detach_selector()
         self.figure.clear()
         self.canvas.draw_idle()
         self._data = None
         self._has_plot = False
+        self._last_sample = ""
+        self._pan_origin = None
+        self._pan_limits = None
 
     @property
     def has_plot(self) -> bool:
@@ -176,11 +243,7 @@ class PlotView(QWidget):
     # ------------------------------------------------------------------
     def set_mode(self, mode: str) -> None:
         self._mode = mode
-        if self._selector is not None:
-            self._selector.set_active(mode in ("zoom", "region"))
-        cursors = {"pick": Qt.CrossCursor, "zoom": Qt.CrossCursor,
-                   "pan": Qt.OpenHandCursor, "region": Qt.CrossCursor}
-        self.canvas.setCursor(cursors.get(mode, Qt.ArrowCursor))
+        self._apply_cursor()
         self.modeChanged.emit(mode)
 
     @property
@@ -192,13 +255,250 @@ class PlotView(QWidget):
         self.regionSelected.emit([])
 
     # ------------------------------------------------------------------
-    def _install_selector(self, ax) -> None:
-        if self._selector is not None:
+    # 滚轮以光标为中心缩放
+    # ------------------------------------------------------------------
+    def _geo_limits(self, ax):
+        """返回当前坐标轴允许的经纬度合法边界（非地理轴返回 None）。"""
+        proj = getattr(ax, "projection", None)
+        if proj is not None:
+            # 仅 PlateCarree 的坐标即经纬度；中心经度非零时不做硬裁剪
+            if type(proj).__name__ == "PlateCarree":
+                lon0 = getattr(proj, "central_longitude", 0.0) or 0.0
+                if abs(float(lon0)) < 1e-6:
+                    return (-180.0, 180.0), (-90.0, 90.0)
+            return None, None
+        d = self._data
+        is_geo = (d is not None
+                  and getattr(d, "x_role", None) is AxisRole.LON
+                  and getattr(d, "y_role", None) is AxisRole.LAT)
+        if is_geo:
+            lon_lim = (-180.0, 180.0)
             try:
-                self._selector.disconnect_events()
+                xv = np.asarray(d.x, dtype="float64").ravel()
+                xv = xv[np.isfinite(xv)]
+                if xv.size and (float(xv.min()) > 180.0
+                                or float(xv.max()) > 180.0):
+                    lon_lim = (0.0, 360.0)
             except Exception:                           # noqa: BLE001
                 pass
-            self._selector = None
+            return lon_lim, (-90.0, 90.0)
+        # 普通 Axes：若当前范围落在经纬度合法区间内，也温和钳位
+        lon_lim = lat_lim = None
+        try:
+            xl = sorted(float(v) for v in ax.get_xlim())
+            yl = sorted(float(v) for v in ax.get_ylim())
+            if xl[0] >= -180.0 - 1e-6 and xl[1] <= 180.0 + 1e-6:
+                lon_lim = (-180.0, 180.0)
+            if yl[0] >= -90.0 - 1e-6 and yl[1] <= 90.0 + 1e-6:
+                lat_lim = (-90.0, 90.0)
+        except Exception:                               # noqa: BLE001
+            pass
+        return lon_lim, lat_lim
+
+    def _on_scroll(self, event) -> None:
+        """鼠标滚轮以光标所在数据坐标为锚点缩放（上滚放大 0.8 / 下滚缩小 1.25）。"""
+        button = str(getattr(event, "button", "") or "").lower()
+        if button == "up":
+            factor = 0.8
+        elif button == "down":
+            factor = 1.25
+        else:
+            return
+        ax = getattr(event, "inaxes", None) or self._first_axes()
+        if ax is None:
+            return
+        x, y = getattr(event, "xdata", None), getattr(event, "ydata", None)
+        if x is None or y is None:
+            # 有些后端只给像素坐标，尝试通过 transData 反算
+            try:
+                ex, ey = getattr(event, "x", None), getattr(event, "y", None)
+                if ex is not None and ey is not None:
+                    x, y = ax.transData.inverted().transform(
+                        (float(ex), float(ey)))
+            except Exception:                           # noqa: BLE001
+                return
+        if x is None or y is None:
+            return
+        try:
+            xl = sorted(float(v) for v in ax.get_xlim())
+            yl = sorted(float(v) for v in ax.get_ylim())
+            xf, yf = float(x), float(y)
+            if not (np.isfinite(xf) and np.isfinite(yf)):
+                return
+            if not all(np.isfinite(v) for v in xl + yl):
+                return
+            # 光标超出当前范围时先夹到范围内，保证锚点有效
+            xc = min(max(xf, xl[0]), xl[1])
+            yc = min(max(yf, yl[0]), yl[1])
+            nx0 = xc - (xc - xl[0]) * factor
+            nx1 = xc + (xl[1] - xc) * factor
+            ny0 = yc - (yc - yl[0]) * factor
+            ny1 = yc + (yl[1] - yc) * factor
+
+            lon_lim, lat_lim = self._geo_limits(ax)
+            if lon_lim is not None:
+                nx0 = max(lon_lim[0], min(lon_lim[1], nx0))
+                nx1 = max(lon_lim[0], min(lon_lim[1], nx1))
+            if lat_lim is not None:
+                ny0 = max(lat_lim[0], min(lat_lim[1], ny0))
+                ny1 = max(lat_lim[0], min(lat_lim[1], ny1))
+            if not (np.isfinite(nx0) and np.isfinite(nx1)
+                    and nx1 - nx0 > 1e-9):
+                return
+            if not (np.isfinite(ny0) and np.isfinite(ny1)
+                    and ny1 - ny0 > 1e-9):
+                return
+
+            orig_x = ax.get_xlim()
+            orig_y = ax.get_ylim()
+            if orig_x[0] <= orig_x[1]:
+                ax.set_xlim(nx0, nx1)
+            else:
+                ax.set_xlim(nx1, nx0)
+            if orig_y[0] <= orig_y[1]:
+                ax.set_ylim(ny0, ny1)
+            else:
+                ax.set_ylim(ny1, ny0)
+            self.canvas.draw_idle()
+        except Exception:                               # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------
+    # 轻量加载提示层（右上角半透明胶囊，不阻塞重绘）
+    # ------------------------------------------------------------------
+    @property
+    def is_loading(self) -> bool:
+        return bool(self._loading_active)
+
+    def set_loading(self, active: bool, message: str = "正在渲染…") -> None:
+        """在画布右上角显示/隐藏轻量加载提示；离屏环境同样安全。"""
+        self._loading_active = bool(active)
+        try:
+            if self._loading_label is None:
+                lbl = QLabel(self)
+                lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                lbl.setAlignment(Qt.AlignCenter)
+                self._loading_label = lbl
+            lbl = self._loading_label
+            lbl.setText(str(message or "正在渲染…"))
+            lbl.setStyleSheet(
+                "QLabel { background-color: rgba(31, 41, 55, 210);"
+                " color: #ffffff; border-radius: 11px;"
+                " padding: 5px 12px; font-size: 12px; }"
+            )
+            if self._loading_active:
+                lbl.adjustSize()
+                lbl.show()
+                lbl.raise_()
+                self._position_loading()
+            else:
+                lbl.hide()
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _position_loading(self) -> None:
+        lbl = self._loading_label
+        if lbl is None:
+            return
+        try:
+            lbl.adjustSize()
+            x = max(8, self.width() - lbl.width() - 14)
+            lbl.move(x, 14)
+            lbl.raise_()
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_loading()
+
+    # ------------------------------------------------------------------
+    # 右键上下文菜单
+    # ------------------------------------------------------------------
+    def _sample_at_local(self, local_pos) -> str:
+        """把画布本地像素坐标换算成数据坐标并取值。"""
+        if local_pos is None:
+            return ""
+        try:
+            x = float(local_pos.x())
+            y = float(self.canvas.height()) - float(local_pos.y())
+            ax = self._first_axes()
+            if ax is None:
+                return ""
+            xd, yd = ax.transData.inverted().transform((x, y))
+            return self._sample(float(xd), float(yd), ax=ax)
+        except Exception:                               # noqa: BLE001
+            return ""
+
+    def _create_context_menu(self, global_pos=None, widget=None) -> QMenu:
+        """构建右键菜单（独立方法便于离屏测试直接检查/触发动作）。"""
+        sample = ""
+        try:
+            if global_pos is not None:
+                w = widget or self.canvas
+                if w is self:
+                    w = self.canvas
+                local = w.mapFromGlobal(global_pos)
+                sample = self._sample_at_local(local)
+        except Exception:                               # noqa: BLE001
+            sample = ""
+        if not sample:
+            sample = self._last_sample
+
+        menu = QMenu(self)
+        act_copy_img = menu.addAction("复制图像到剪贴板")
+        act_copy_img.triggered.connect(self.copyImageRequested.emit)
+
+        act_copy_val = menu.addAction("复制当前点数值")
+        act_copy_val.setEnabled(bool(sample))
+
+        def _copy_value() -> None:
+            if not sample:
+                return
+            try:
+                from PySide6.QtWidgets import QApplication
+                QApplication.clipboard().setText(sample)
+            except Exception:                           # noqa: BLE001
+                pass
+
+        act_copy_val.triggered.connect(_copy_value)
+        act_reset = menu.addAction("重置视图")
+        act_reset.triggered.connect(self.reset_view)
+
+        menu.addSeparator()
+        act_pin_a = menu.addAction("设为对比图 A（基准）")
+        act_pin_a.triggered.connect(
+            lambda _checked=False: self.pinCompareRequested.emit("A"))
+        act_pin_b = menu.addAction("设为对比图 B（对比）")
+        act_pin_b.triggered.connect(
+            lambda _checked=False: self.pinCompareRequested.emit("B"))
+
+        # 保存动作引用，方便集成/测试按属性查找
+        self._ctx_copy_image = act_copy_img
+        self._ctx_copy_value = act_copy_val
+        self._ctx_reset_view = act_reset
+        self._ctx_pin_a = act_pin_a
+        self._ctx_pin_b = act_pin_b
+        self._context_menu = menu
+        return menu
+
+    def _show_context_menu(self, global_pos, widget=None) -> None:
+        try:
+            menu = self._create_context_menu(global_pos, widget)
+            menu.exec(global_pos)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def contextMenuEvent(self, event) -> None:
+        """控件级右键事件兜底（画布覆盖时主要由 customContextMenuRequested 触发）。"""
+        try:
+            self._show_context_menu(event.globalPos(), self.canvas)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------
+    def _install_selector(self, ax) -> None:
+        self._detach_selector()
         try:
             self._selector = RectangleSelector(
                 ax, self._on_rect, useblit=False, button=[1],
@@ -280,6 +580,7 @@ class PlotView(QWidget):
             return
         text = self._sample(event.xdata, event.ydata, ax=event.inaxes)
         if text:
+            self._last_sample = text
             self.coordsChanged.emit(text)
 
     def _sample(self, x, y, ax=None) -> str:
