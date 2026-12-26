@@ -22,6 +22,31 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 
+def _safe_print(*args, **kw) -> None:
+    """无控制台环境下安全输出：目标流为 None 时静默跳过。"""
+    if "file" in kw:
+        stream = kw.get("file")
+    else:
+        stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        print(*args, **kw)
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _safe_flush() -> None:
+    """安全刷新标准输出与标准错误，流缺失或已关闭时静默跳过。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except Exception:                               # noqa: BLE001
+            pass
+
+
 def _enable_crash_log() -> str:
     """
     打开崩溃日志。
@@ -91,11 +116,11 @@ def _crash_probe(argv) -> int:
 
     log_path = _enable_crash_log()
     _install_excepthook(log_path)
-    print("崩溃日志：%s" % log_path, flush=True)
+    _safe_print("崩溃日志：%s" % log_path, flush=True)
 
     data = next((a for a in argv if not a.startswith("-")), "")
     if not data or not os.path.exists(data):
-        print("用法：NCSight.exe --crashprobe <某个.nc>", flush=True)
+        _safe_print("用法：NCSight.exe --crashprobe <某个.nc>", flush=True)
         return 2
 
     from ncsight.gui.app import create_app
@@ -105,7 +130,7 @@ def _crash_probe(argv) -> int:
     win = MainWindow()
     win.resize(1400, 860)
     win.show()
-    print("主窗口已显示", flush=True)
+    _safe_print("主窗口已显示", flush=True)
 
     def pump(sec):
         t0 = time.perf_counter()
@@ -126,7 +151,7 @@ def _crash_probe(argv) -> int:
         return -1.0
 
     def say(msg):
-        print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+        _safe_print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
 
     def run():
         import traceback
@@ -230,16 +255,30 @@ def main() -> int:
         return 4
 
 
+def _parse_selftest_args(rest):
+    """解析自检参数，返回 (out_dir, dataset)。"""
+    out_dir = None
+    dataset = None
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--outdir":
+            if i + 1 < len(rest):
+                out_dir = rest[i + 1]
+                i += 2
+                continue
+            i += 1
+            continue
+        if not a.startswith("-"):
+            dataset = a
+        i += 1
+    return out_dir, dataset
+
+
 def _selftest(rest) -> int:
     """离屏自检：验证打包后的运行环境是否完整。"""
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    out_dir = None
-    dataset = None
-    for i, a in enumerate(rest):
-        if a == "--outdir" and i + 1 < len(rest):
-            out_dir = rest[i + 1]
-        elif not a.startswith("-") and not a.startswith("--"):
-            dataset = a
+    out_dir, dataset = _parse_selftest_args(rest)
     out_dir = out_dir or os.path.join(os.path.expanduser("~"), ".ncsight", "selftest")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -253,7 +292,7 @@ def _selftest(rest) -> int:
             ok = False
         msg = "[%s] %-24s %s" % ("OK  " if status else "FAIL", name, extra)
         lines.append(msg)
-        print(msg, flush=True)
+        _safe_print(msg, flush=True)
         # 同时逐行落盘：万一自检卡住被强杀，也能知道停在哪一步
         try:
             with open(log_path, "a", encoding="utf-8") as fh:
@@ -267,7 +306,7 @@ def _selftest(rest) -> int:
         open(log_path, "w", encoding="utf-8").close()
     except Exception:                                   # noqa: BLE001
         pass
-    print("自检开始（追踪日志：%s）" % log_path, flush=True)
+    _safe_print("自检开始（追踪日志：%s）" % log_path, flush=True)
 
     # 1) 版本与运行环境
     try:
@@ -285,7 +324,8 @@ def _selftest(rest) -> int:
 
     # 2) 关键依赖
     for mod in ("numpy", "matplotlib", "cartopy", "pyproj", "netCDF4",
-                "PySide6.QtWidgets", "scipy", "cmocean", "cmcrameri", "yaml"):
+                "PySide6.QtWidgets", "scipy", "scipy.stats", "cmocean",
+                "cmcrameri", "yaml"):
         try:
             m = __import__(mod, fromlist=["__version__"])
             note("依赖 %s" % mod, True, getattr(m, "__version__", ""))
@@ -380,18 +420,17 @@ def _report(lines, ok, out_dir) -> int:
     try:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
-        print("\n自检报告：%s" % path)
+        _safe_print("\n自检报告：%s" % path)
     except Exception:                                   # noqa: BLE001
         pass
-    print("\n自检结果：%s" % ("全部通过" if ok else "存在失败项"))
+    _safe_print("\n自检结果：%s" % ("全部通过" if ok else "存在失败项"))
     rc = 0 if ok else 1
 
     # ★ 必须强制退出 ★
     # 自检过程建过 QApplication 与 matplotlib Figure；正常 return 之后，
     # 进程会被 Qt / 字体管理器留下的非守护线程挂住而不退出 ——
     # 表现就是调用方（build_exe.py）一直等在那里。用 os._exit 直接结束。
-    sys.stdout.flush()
-    sys.stderr.flush()
+    _safe_flush()
     try:
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance()
@@ -405,7 +444,7 @@ def _report(lines, ok, out_dir) -> int:
 
 def _fail(message: str) -> None:
     """双击运行时没有控制台，用消息框把错误显示出来，而不是静默退出。"""
-    sys.stderr.write(message + "\n")
+    _safe_print(message, file=sys.stderr)
     try:
         import ctypes
         ctypes.windll.user32.MessageBoxW(0, message, "NCSight 启动失败", 0x10)

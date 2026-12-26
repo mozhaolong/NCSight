@@ -577,5 +577,58 @@ class TestReleaseBump:
         assert "'add', '-A'" not in source
 
 
+def _load_gui_entry():
+    """按文件路径加载打包入口，避免依赖 packaging 是包。"""
+    path = os.path.join(ROOT, "packaging", "gui_entry.py")
+    mod_name = "_ncsight_test_gui_entry"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestGuiEntryNoConsole:
+    def test_无控制台时fail和参数解析不崩溃(self, monkeypatch):
+        gui_entry = _load_gui_entry()
+        import ctypes
+
+        # 避免 Windows 上真的弹出模态消息框阻塞测试
+        monkeypatch.setattr(
+            ctypes, "windll",
+            SimpleNamespace(user32=SimpleNamespace(MessageBoxW=lambda *a: 0)),
+            raising=False,
+        )
+        with monkeypatch.context() as m:
+            m.setattr(sys, "stdout", None)
+            m.setattr(sys, "stderr", None)
+            gui_entry._fail("测试无控制台错误")
+            gui_entry._safe_print("应静默跳过", flush=True)
+            gui_entry._safe_flush()
+            out_dir, dataset = gui_entry._parse_selftest_args(
+                ["--outdir", r"C:\tmp\out"])
+        assert out_dir == r"C:\tmp\out"
+        assert dataset is None
+
+    def test_outdir路径不会被误当作dataset(self):
+        gui_entry = _load_gui_entry()
+        out_dir, dataset = gui_entry._parse_selftest_args(
+            ["--outdir", "/data/out"])
+        assert out_dir == "/data/out"
+        assert dataset is None
+
+        out_dir, dataset = gui_entry._parse_selftest_args(
+            ["--outdir", "/data/out", "/data/a.nc"])
+        assert out_dir == "/data/out"
+        assert dataset == "/data/a.nc"
+
+        out_dir, dataset = gui_entry._parse_selftest_args(
+            ["/data/a.nc", "--outdir", "/data/out"])
+        assert out_dir == "/data/out"
+        assert dataset == "/data/a.nc"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
