@@ -284,5 +284,8 @@ def scrollable(widget: QWidget) -> QScrollArea:
     area.setFrameShape(QFrame.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     area.setWidget(widget)
-    area.setStyleSheet("QScrollArea{background:%s;border:none;}" % UI["window"])
+    # 绘图控制区位于浅灰 #PanelBody 内，滚动容器跟随面板底色避免白底穿透
+    area.setStyleSheet("QScrollArea{background:%s;border:none;}"
+                       "QScrollArea > QWidget > QWidget{background:transparent;}"
+                       % UI["panel"])
     return area
