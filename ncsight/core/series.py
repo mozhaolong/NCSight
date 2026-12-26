@@ -603,8 +603,9 @@ def _record_to_entry(rec: Dict[str, object]) -> tuple:
             float(rec.get("valid_fraction", 0.0) or 0.0))
 
 
-def _load_jsonl_cache(cache_path: Optional[str]) -> Tuple[Dict[str, List[dict]], List[str]]:
-    cached: Dict[str, List[dict]] = {}
+def _load_jsonl_cache(cache_path: Optional[str]
+                      ) -> Tuple[Dict[str, Dict[str, object]], List[str]]:
+    cached: Dict[str, Dict[str, object]] = {}
     warns: List[str] = []
     if not cache_path or not os.path.isfile(cache_path):
         return cached, warns
@@ -622,20 +623,33 @@ def _load_jsonl_cache(cache_path: Optional[str]) -> Tuple[Dict[str, List[dict]],
                 key = obj.get("key")
                 records = obj.get("records")
                 if key and isinstance(records, list):
-                    cached[str(key)] = records
+                    cached[str(key)] = {
+                        "records": records,
+                        "skipped_low_coverage": int(
+                            obj.get("skipped_low_coverage") or 0),
+                        "time_source": (obj.get("time_source")
+                                        or obj.get("src_kind")),
+                    }
     except Exception as exc:                            # noqa: BLE001
         warns.append("读取缓存文件失败，已忽略缓存：%s" % exc)
     return cached, warns
 
 
 def _append_cache_line(cache_path: str, key: str, path: str,
-                       records: List[dict]) -> None:
+                       records: List[dict], skipped_low_coverage: int = 0,
+                       time_source: Optional[str] = None) -> None:
     parent = os.path.dirname(os.path.abspath(cache_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    line = json.dumps({"key": key, "path": os.path.abspath(path),
-                       "records": records}, ensure_ascii=False,
-                      separators=(",", ":"))
+    payload = {
+        "key": key,
+        "path": os.path.abspath(path),
+        "records": records,
+        "skipped_low_coverage": int(skipped_low_coverage or 0),
+        "time_source": time_source,
+        "src_kind": time_source,
+    }
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     with open(cache_path, "a", encoding="utf-8") as fh:
         fh.write(line + "\n")
 
@@ -747,7 +761,17 @@ class SeriesBuilder:
             self.select, self.max_cells, self.quality_var,
             self.quality_accept, self.min_valid_fraction)
 
-    def _result_from_cache(self, path: str, records: List[dict]) -> Dict[str, object]:
+    def _result_from_cache(self, path: str,
+                           cached_obj: object) -> Dict[str, object]:
+        if isinstance(cached_obj, dict):
+            records = list(cached_obj.get("records") or [])
+            skipped_low = int(cached_obj.get("skipped_low_coverage") or 0)
+            src_kind = (cached_obj.get("time_source")
+                        or cached_obj.get("src_kind"))
+        else:
+            records = list(cached_obj or [])
+            skipped_low = 0
+            src_kind = None
         entries = [_record_to_entry(r) for r in records]
         first = entries[0] if entries else None
         return {
@@ -755,8 +779,8 @@ class SeriesBuilder:
             "label": (first[2] if first else ""),
             "units": (first[3] if first else ""),
             "long_name": (first[4] if first else ""),
-            "src_kind": None, "bad": None,
-            "skipped_low_coverage": 0, "warnings": [],
+            "src_kind": src_kind, "bad": None,
+            "skipped_low_coverage": skipped_low, "warnings": [],
             "from_cache": True,
         }
 
@@ -784,7 +808,7 @@ class SeriesBuilder:
                                     % len(self.paths))
 
         # ---- 缓存加载 + 任务划分 ----
-        cached_map: Dict[str, List[dict]] = {}
+        cached_map: Dict[str, Dict[str, object]] = {}
         if self.cache_path:
             cached_map, cache_warns = _load_jsonl_cache(self.cache_path)
             for w in cache_warns:
@@ -852,10 +876,17 @@ class SeriesBuilder:
                             if self.cache_path and res.get("entries"):
                                 records = [_entry_to_record(e)
                                            for e in res["entries"]]
-                                cached_map[key] = records
+                                low = int(res.get("skipped_low_coverage") or 0)
+                                src_k = res.get("src_kind")
+                                cached_map[key] = {
+                                    "records": records,
+                                    "skipped_low_coverage": low,
+                                    "time_source": src_k,
+                                }
                                 try:
                                     _append_cache_line(self.cache_path, key,
-                                                       path, records)
+                                                       path, records, low,
+                                                       src_k)
                                 except Exception as exc:  # noqa: BLE001
                                     self.warnings.append(
                                         "写入缓存失败：%s" % exc)
@@ -894,10 +925,16 @@ class SeriesBuilder:
                     if self.cache_path and res.get("entries"):
                         records = [_entry_to_record(e)
                                    for e in res["entries"]]
-                        cached_map[key] = records
+                        low = int(res.get("skipped_low_coverage") or 0)
+                        src_k = res.get("src_kind")
+                        cached_map[key] = {
+                            "records": records,
+                            "skipped_low_coverage": low,
+                            "time_source": src_k,
+                        }
                         try:
                             _append_cache_line(self.cache_path, key, path,
-                                               records)
+                                               records, low, src_k)
                         except Exception as exc:        # noqa: BLE001
                             self.warnings.append("写入缓存失败：%s" % exc)
                     done_count += 1

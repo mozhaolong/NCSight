@@ -479,17 +479,25 @@ def spatial_composite(
         except TypeError:
             progress(total, total)
 
-    field_name = ref_field.name or resolved_var
-    field = _copy_field(ref_field, out, name=field_name)
+    base_name = ref_field.name or resolved_var
+    base_long = ref_field.long_name or resolved_var or base_name
+    if stat_name == "count":
+        field = _copy_field(
+            ref_field, out, name="%s_count" % base_name,
+            long_name="%s 有效观测次数" % base_long, units="次")
+    else:
+        field = _copy_field(ref_field, out, name=base_name)
     count_field = _copy_field(
         ref_field, cnt_arr.astype("float64"),
-        name="%s_count" % field_name,
-        long_name="有效观测次数（%s）" % (ref_field.long_name or variable),
+        name="%s_count" % base_name,
+        long_name="%s 有效观测次数" % base_long,
         units="次",
     )
     # 只读诊断属性，方便结果追溯
     field.attrs = dict(field.attrs)
     field.attrs["composite_stat"] = stat_name
+    count_field.attrs = dict(count_field.attrs)
+    count_field.attrs["composite_stat"] = "count"
 
     return CompositeResult(
         field=field,

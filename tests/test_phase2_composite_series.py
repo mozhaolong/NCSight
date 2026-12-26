@@ -31,7 +31,8 @@ from ncsight.core.series import (SeriesBuilder, SeriesCancelledError,
 FILL = -9999.0
 
 
-def _write_field_nc(path: str, values, qual=None, lat=None, lon=None) -> str:
+def _write_field_nc(path: str, values, qual=None, lat=None, lon=None,
+                    time_days=None) -> str:
     """写一个带 lat/lon 与可选 qual_sst 的迷你二维场。"""
     arr = np.asarray(values, dtype="float64")
     ny, nx = arr.shape
@@ -42,6 +43,11 @@ def _write_field_nc(path: str, values, qual=None, lat=None, lon=None) -> str:
     with nc.Dataset(path, "w") as ds:
         ds.createDimension("lat", ny)
         ds.createDimension("lon", nx)
+        if time_days is not None:
+            ds.createDimension("time", 1)
+            tv = ds.createVariable("time", "f4", ("time",))
+            tv.units = "days since 2018-01-01"
+            tv[:] = np.array([time_days], dtype="f4")
         la = ds.createVariable("lat", "f4", ("lat",))
         la.units = "degrees_north"
         la.standard_name = "latitude"
@@ -60,6 +66,33 @@ def _write_field_nc(path: str, values, qual=None, lat=None, lon=None) -> str:
                                   fill_value=255)
             q.units = "1"
             q[:] = np.asarray(qual, dtype="u1")
+    return str(path)
+
+
+def _write_multistep_nc(path: str) -> str:
+    """写一个 (time=2, lat, lon) 文件：第 1 步全覆盖、第 2 步低覆盖（用于缓存元信息）。"""
+    with nc.Dataset(path, "w") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("lat", 3)
+        ds.createDimension("lon", 4)
+        tv = ds.createVariable("time", "f4", ("time",))
+        tv.units = "days since 2018-01-01"
+        tv.standard_name = "time"
+        tv[:] = np.array([0.0, 1.0], dtype="f4")
+        la = ds.createVariable("lat", "f4", ("lat",))
+        la.units = "degrees_north"
+        la[:] = [20.0, 0.0, -20.0]
+        lo = ds.createVariable("lon", "f4", ("lon",))
+        lo.units = "degrees_east"
+        lo[:] = [-30.0, -10.0, 10.0, 30.0]
+        v = ds.createVariable("sst", "f4", ("time", "lat", "lon"),
+                              fill_value=FILL)
+        v.units = "degree_C"
+        v.long_name = "Sea Surface Temperature"
+        arr = np.full((2, 3, 4), FILL, dtype="f4")
+        arr[0] = 20.0
+        arr[1, 0, 0] = 99.0          # 有效覆盖率 1/12 < 0.5，应被跳过并计数
+        v[:] = arr
     return str(path)
 
 
@@ -189,6 +222,18 @@ class TestCompositeStreaming:
         assert comp_cover > single_cover + 0.2
         assert comp_cover == pytest.approx(1.0)
 
+    def test_count统计与有效次数场使用独立元数据(self, tmp_path):
+        paths = _make_day_files(tmp_path, n=2, shape=(4, 5))
+        res = spatial_composite(paths, variable="sst", stat="count")
+        for fd in (res.field, res.valid_count):
+            assert fd.name.endswith("_count")
+            assert "有效观测次数" in fd.long_name
+            assert fd.units == "次"
+        assert res.field.name == "sst_count"
+        assert res.valid_count.name == "sst_count"
+        assert np.allclose(res.field.values, 2.0)
+        assert np.allclose(res.valid_count.values, 2.0)
+
     def test_min_count过滤稀疏格点(self, tmp_path):
         arr1 = np.array([[10.0, np.nan], [np.nan, np.nan]])
         p1 = _write_field_nc(str(tmp_path / "V.20180101.nc"), arr1)
@@ -297,6 +342,7 @@ class TestSeriesIndustrial:
         assert len(lines) == 4
         rec = json.loads(lines[0])
         assert set(["key", "path", "records"]).issubset(rec.keys())
+        assert "skipped_low_coverage" in rec and "time_source" in rec
         assert len(rec["key"]) == 64
 
         # 即使底层读取完全不可用，命中缓存也应秒续
@@ -306,6 +352,32 @@ class TestSeriesIndustrial:
         monkeypatch.setattr("ncsight.core.series.NcSource", _boom)
         t2 = SeriesBuilder(paths, variable="sst", cache_path=cache).build()
         assert t2.meta["cache_hits"] == 4
+        assert np.array_equal(t1.time, t2.time)
+        np.testing.assert_allclose(t1.values, t2.values)
+
+    def test_缓存恢复time_source与skipped_low_coverage(self, tmp_path,
+                                                       monkeypatch):
+        p_multi = _write_multistep_nc(str(tmp_path / "M.20180101.nc"))
+        paths = [p_multi]
+        for i in range(2, 5):
+            p = str(tmp_path / ("M.201801%02d.nc" % i))
+            _write_field_nc(p, np.full((3, 4), 20.0 + i), time_days=float(i - 1))
+            paths.append(p)
+        cache = str(tmp_path / "meta_cache.jsonl")
+        t1 = SeriesBuilder(paths, variable="sst", min_valid_fraction=0.5,
+                           cache_path=cache).build()
+        assert t1.time_source == "variable"
+        assert t1.meta["skipped_low_coverage"] == 1
+
+        def _boom(*a, **kw):
+            raise AssertionError("不应重新读取文件")
+
+        monkeypatch.setattr("ncsight.core.series.NcSource", _boom)
+        t2 = SeriesBuilder(paths, variable="sst", min_valid_fraction=0.5,
+                           cache_path=cache).build()
+        assert t2.meta["cache_hits"] == 4
+        assert t2.time_source == t1.time_source == "variable"
+        assert t2.meta["skipped_low_coverage"] == 1
         assert np.array_equal(t1.time, t2.time)
         np.testing.assert_allclose(t1.values, t2.values)
 
@@ -426,6 +498,38 @@ class TestBatchAndAnimate:
         for f in files:
             assert os.path.getmtime(os.path.join(out_dir, f)) == mtimes[f]
 
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_batch含损坏文件保留打开失败项(self, sample_path, tmp_path,
+                                        workers):
+        data_dir = tmp_path / ("bad_data_%d" % workers)
+        data_dir.mkdir()
+        good1 = str(data_dir / "good1.nc")
+        good2 = str(data_dir / "good2.nc")
+        shutil.copy(sample_path, good1)
+        shutil.copy(sample_path, good2)
+        bad = str(data_dir / "broken.nc")
+        with open(bad, "wb") as fh:
+            fh.write(b"this is not a netcdf file")
+        spec = PlotSpec(variable="sst", kind="map", preset="single")
+        res = batch_run([good1, bad, good2], spec,
+                        str(tmp_path / ("bad_figs_%d" % workers)),
+                        pattern="{stem}", fmt="png", dpi=40, workers=workers)
+        assert res.n_ok == 2 and res.n_fail == 1
+        assert len(res.items) == 3
+        errs = [it for it in res.items if not it.ok]
+        assert len(errs) == 1
+        assert errs[0].source_path == bad
+        assert "打开失败" in errs[0].error
+
+    def test_cli_batch损坏文件返回非零(self, tmp_path, capsys):
+        bad = str(tmp_path / "broken.nc")
+        with open(bad, "wb") as fh:
+            fh.write(b"not netcdf")
+        rc = main(["batch", bad, "-o", str(tmp_path / "out"),
+                   "-v", "sst", "--dpi", "40"])
+        assert rc == 1
+        assert "失败 1" in capsys.readouterr().out
+
     def test_batch取消标记cancelled(self, sample_path, tmp_path):
         data_dir = tmp_path / "d2"
         data_dir.mkdir()
@@ -512,6 +616,76 @@ class TestCliPhase2:
         rc = main(["composite", *paths, "--spec", sp, "--dpi", "50",
                    "-o", out, "--out-npz", str(tmp_path / "c2.npz")])
         assert rc == 0 and os.path.getsize(out) > 200
+
+    def test_cli_composite_spec三维切片与max_cells透传(self, tmp_path):
+        p = _write_time_stack_nc(str(tmp_path / "V.20180101.nc"), ntime=3)
+        # helper 数值：time=2 → 15 + 2*3 + 1 = 22
+        sp = str(tmp_path / "slice.yaml")
+        PlotSpec(variable="sst", select={"time": 2}, max_cells=10,
+                 preset="single").save(sp)
+        out = str(tmp_path / "slice.png")
+        npz = str(tmp_path / "slice.npz")
+        rc = main(["composite", p, "--spec", sp, "--dpi", "40",
+                   "-o", out, "--out-npz", npz])
+        assert rc == 0 and os.path.getsize(out) > 200
+        d = np.load(npz)
+        assert d["values"].shape == (2, 4)     # max_cells=10 触发统一降采样
+        assert np.allclose(d["values"], 22.0)
+
+    def test_cli_composite_count元数据与计数图色标重置(self, tmp_path,
+                                                    monkeypatch):
+        paths = _make_day_files(tmp_path, n=2, shape=(4, 5))
+        sp = str(tmp_path / "count_spec.yaml")
+        PlotSpec(variable="sst", preset="single", vmin=-2.0, vmax=45.0,
+                 center_zero=True, log=True, cmap="thermal",
+                 colorbar_label="SST").save(sp)
+        out_map = str(tmp_path / "count_map.png")
+        out_days = str(tmp_path / "count_days.png")
+        out_npz = str(tmp_path / "count.npz")
+
+        import ncsight.cli as cli_mod
+        orig_render = cli_mod.render
+        seen = []
+
+        def _spy_render(spec, source, *a, **kw):
+            seen.append(spec)
+            return orig_render(spec, source, *a, **kw)
+
+        monkeypatch.setattr(cli_mod, "render", _spy_render)
+        rc = main(["composite", *paths, "--spec", sp, "--stat", "count",
+                   "-o", out_map, "--out-count", out_days,
+                   "--out-npz", out_npz, "--dpi", "40"])
+        assert rc == 0
+        assert os.path.getsize(out_map) > 200
+        assert os.path.getsize(out_days) > 200
+        assert len(seen) >= 2
+        for sp_used in seen:
+            if sp_used.variable.endswith("_count"):
+                assert sp_used.vmin is None and sp_used.vmax is None
+                assert sp_used.center_zero is False
+                assert sp_used.log is False
+                assert sp_used.colorbar_label is None
+                assert sp_used.cmap == "viridis"
+        d = np.load(out_npz)
+        assert str(d["units"]) == "次"
+        assert str(d["name"]).endswith("_count")
+        assert "有效观测次数" in str(d["long_name"])
+
+    def test_cli_timeseries_max_cells透传(self, tmp_path, monkeypatch):
+        paths = _make_day_files(tmp_path, n=4, shape=(4, 5))
+        from ncsight.core import series as series_mod
+        captured = {}
+        orig_init = series_mod.SeriesBuilder.__init__
+
+        def _spy_init(self, *a, **kw):
+            captured.update(kw)
+            return orig_init(self, *a, **kw)
+
+        monkeypatch.setattr(series_mod.SeriesBuilder, "__init__", _spy_init)
+        rc = main(["timeseries", *paths, "-v", "sst",
+                   "-o", str(tmp_path / "ts_max.png"), "--dpi", "40"])
+        assert rc == 0
+        assert captured.get("max_cells") == 1_500_000
 
     def test_cli_timeseries导出CSV与报告并行缓存(self, tmp_path, capsys):
         paths = _make_day_files(tmp_path, n=4, shape=(5, 6))

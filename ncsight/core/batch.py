@@ -183,6 +183,7 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
     """
     os.makedirs(out_dir, exist_ok=True)
     result = BatchResult()
+    open_error_items: List[BatchItem] = []
 
     # 先展开成任务清单，好让进度条有确切总数
     tasks: List[tuple] = []
@@ -206,8 +207,10 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
                         dimval = _format_dimval(axis_vals, i) if over_dim else str(i)
                         tasks.append((path, var, i, n, dimval))
         except Exception as exc:                        # noqa: BLE001
-            result.items.append(BatchItem(source_path=path, spec=spec_template,
-                                          error="打开失败：%s" % exc))
+            # 预扫描阶段打开失败的文件必须保留到最终结果，不能被有序结果覆盖
+            open_error_items.append(BatchItem(
+                source_path=path, spec=spec_template,
+                error="打开失败：%s" % exc))
 
     # 当沿维度批量且模板没有区分字段时，自动追加 _{dim}_{dimval} 防止静默覆盖
     effective_pattern = pattern
@@ -343,7 +346,7 @@ def batch_run(paths: Sequence[str], spec_template: PlotSpec,
             except TypeError:
                 executor.shutdown(wait=True)
 
-    result.items = [it for it in ordered if it is not None]
+    result.items = open_error_items + [it for it in ordered if it is not None]
     return result
 
 

@@ -384,6 +384,7 @@ def cmd_timeseries(args) -> int:
                 min_valid_fraction=float(getattr(args, "min_valid_fraction", 0.0) or 0.0),
                 workers=int(getattr(args, "workers", 1) or 1),
                 cache_path=getattr(args, "cache", None),
+                max_cells=int(spec.max_cells or 400_000),
             )
             ts = builder.build()
             ts.meta["builder_warnings"] = list(builder.warnings)
@@ -453,7 +454,8 @@ def _field_adapter(fd):
 
 
 def _render_composite_field(field, base_spec, out_path: str, dpi: int = 150,
-                            title: Optional[str] = None) -> str:
+                            title: Optional[str] = None,
+                            is_count: bool = False) -> str:
     """渲染一个合成后的二维场并保存到文件。"""
     import matplotlib.pyplot as plt
     from .core.export import save_figure
@@ -462,6 +464,17 @@ def _render_composite_field(field, base_spec, out_path: str, dpi: int = 150,
     sp.kind = "map"
     sp.variable = field.name
     sp.quality_var = None          # 合成阶段已经应用过质量过滤，避免重复读源
+    count_like = (bool(is_count)
+                  or str(getattr(field, "units", "") or "") == "次"
+                  or str(getattr(field, "name", "") or "").endswith("_count"))
+    if count_like:
+        # 观测次数是顺序计数场，必须重置物理量色标约束与标签，避免被压成一条线
+        sp.vmin = None
+        sp.vmax = None
+        sp.center_zero = False
+        sp.log = False
+        sp.colorbar_label = None
+        sp.cmap = "viridis"
     if title is not None:
         sp.title = title
     res = render(sp, _field_adapter(field))
@@ -517,9 +530,11 @@ def cmd_composite(args) -> int:
             return "%s_%02d%s" % (stem, idx + 1, ext)
 
         for gi, (label, gpaths) in enumerate(groups):
+            selected = dict(spec.select or {})
             res = spatial_composite(
                 gpaths, variable=var, stat=stat, bbox=bbox,
-                quality_var=qvar, quality_accept=qaccept,
+                select=selected, quality_var=qvar, quality_accept=qaccept,
+                max_cells=int(spec.max_cells or 0),
                 progress=None,
             )
             cov = 0.0
@@ -537,7 +552,9 @@ def cmd_composite(args) -> int:
 
             img_path = _suffix(out_img, gi)
             if img_path:
-                saved = _render_composite_field(res.field, spec, img_path, dpi=dpi)
+                saved = _render_composite_field(
+                    res.field, spec, img_path, dpi=dpi,
+                    is_count=(stat == "count"))
                 print("已输出：%s" % saved)
             npz_path = _suffix(out_npz, gi)
             if npz_path:
@@ -547,7 +564,8 @@ def cmd_composite(args) -> int:
             if cnt_path:
                 title = (spec.title + " · 有效观测次数") if spec.title else "有效观测次数"
                 saved_cnt = _render_composite_field(
-                    res.valid_count, spec, cnt_path, dpi=dpi, title=title)
+                    res.valid_count, spec, cnt_path, dpi=dpi, title=title,
+                    is_count=True)
                 print("有效观测次数图已输出：%s" % saved_cnt)
         return 0
     except Exception as exc:                            # noqa: BLE001
