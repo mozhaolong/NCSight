@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import math
 import os
@@ -71,6 +72,11 @@ COLORBAR_LOCATIONS = [
 ]
 
 
+class RenderCancelledError(RuntimeError):
+    """渲染/计算过程被协作取消时抛出的公开异常。"""
+    pass
+
+
 @dataclass
 class PlotSpec:
     """一张图的完整描述。可序列化、可比较、可版本管理。"""
@@ -110,6 +116,13 @@ class PlotSpec:
     series_point: Optional[Tuple[float, float]] = None
     #: 要计算的科学指标（见 core/indicators.py 的 INDICATOR_CATALOG）
     indicators: List[str] = field(default_factory=list)
+    # ---------- Phase 2 时序工业化 / 空间合成统一契约 ----------
+    series_quality_var: Optional[str] = None
+    series_quality_accept: str = "0:2"
+    series_min_valid_fraction: float = 0.0
+    series_workers: int = 1
+    series_cache_path: Optional[str] = None
+    composite_stat: str = ""
 
     # ---------- 地图 ----------
     projection: str = "PlateCarree"
@@ -532,27 +545,63 @@ def make_cmap_norm(data: FieldData, spec: PlotSpec,
     return cmap, norm, (vmin, vmax)
 
 
+def check_cancel(on_cancel) -> None:
+    """协作取消检查点：``on_cancel()`` 为真时立即抛出公开取消异常。"""
+    if on_cancel is None:
+        return
+    if bool(on_cancel()):
+        raise RenderCancelledError("渲染已取消")
+
+
+def _dispatch_render(fn, *args, **kwargs):
+    """按目标渲染函数签名过滤关键字，兼容尚未接受 progress/on_cancel 的图型模块。"""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                         for p in params.values())
+        if accepts_kw:
+            kw = dict(kwargs)
+        else:
+            kw = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):                     # noqa: BLE001
+        kw = {}
+        for k in ("fig", "ax"):
+            if k in kwargs:
+                kw[k] = kwargs[k]
+    return fn(*args, **kw)
+
+
 def render(spec: PlotSpec, source,
-           fig=None, ax=None, progress=None) -> RenderResult:
+           fig=None, ax=None, progress=None,
+           on_cancel=None) -> RenderResult:
     """
     唯一渲染入口。根据 spec.kind 分发到具体图型模块。
 
     `source` 的形态随图型而定：
-      * 地图 / 剖面 / Hovmöller / 折线 → 一个 `NcSource`
+      * 地图 / 剖面 / Hovmöller / 折线 → 一个 `NcSource` 或现成的 `FieldData`
       * 时序 / 功率谱 → 文件路径列表，或一条已构建好的 `TimeSeries`
+
+    `on_cancel` 为可选协作取消回调；在关键检查点（读取前、渲染前等）
+    返回 True 时立即抛出 `RenderCancelledError`。
     """
+    check_cancel(on_cancel)
     kind = resolve_kind(spec, source)
 
     # 时序 / 功率谱走独立路径：它的「数据源」是一批文件或一条已构建的序列，
     # 而不是单个 NcSource（也没有 variables 表可以查），所以最先分流。
     if kind in ("series", "spectrum"):
         from . import series_plot
-        return series_plot.render(spec, source, fig=fig, ax=ax,
-                                  progress=progress)
+        return _dispatch_render(series_plot.render, spec, source,
+                                fig=fig, ax=ax, progress=progress,
+                                on_cancel=on_cancel)
 
     style.apply_theme(base_fontsize=spec.fontsize)
 
-    if not spec.variable:
+    if isinstance(source, FieldData):
+        if not spec.variable:
+            spec.variable = source.name or "value"
+    elif not spec.variable:
         # 用「主变量」启发式，而不是简单取第一个 ——
         # 否则 L3 产品一打开就是 qual_sst（质量标记）而不是 sst。
         try:
@@ -563,24 +612,30 @@ def render(spec: PlotSpec, source,
             raise ValueError("数据集中没有可制图的变量")
         spec.variable = primary.name
 
+    # 渲染前检查点：变量解析 / 读取之前最后一次协作取消检查
+    check_cancel(on_cancel)
+
     if kind == "map":
         from . import map_plot
-        return map_plot.render(spec, source, fig=fig, ax=ax)
+        return _dispatch_render(map_plot.render, spec, source,
+                                fig=fig, ax=ax, progress=progress,
+                                on_cancel=on_cancel)
 
     if kind == "vector":
         from . import vector
-        return vector.render(spec, source, fig=fig, ax=ax)
+        return _dispatch_render(vector.render, spec, source, fig=fig, ax=ax)
     if kind == "hovmoller":
         from . import hovmoller
-        return hovmoller.render(spec, source, fig=fig, ax=ax)
+        return _dispatch_render(hovmoller.render, spec, source, fig=fig, ax=ax)
     if kind == "section":
         from . import section
-        return section.render(spec, source, fig=fig, ax=ax)
+        return _dispatch_render(section.render, spec, source, fig=fig, ax=ax)
     if kind == "zonal":
         from . import line_plot
-        return line_plot.render_zonal(spec, source, fig=fig, ax=ax)
+        return _dispatch_render(line_plot.render_zonal, spec, source,
+                                fig=fig, ax=ax)
     from . import line_plot
-    return line_plot.render(spec, source, fig=fig, ax=ax)
+    return _dispatch_render(line_plot.render, spec, source, fig=fig, ax=ax)
 
 
 # --------------------------------------------------------------------------
@@ -889,6 +944,228 @@ def apply_labels(ax, spec: PlotSpec, data: Optional[FieldData] = None,
 def make_figure(spec: PlotSpec):
     figsize = tuple(spec.figsize) if spec.figsize else style.figure_preset(spec.preset)
     return style.new_figure(figsize=figsize, dpi=spec.dpi)
+
+
+# --------------------------------------------------------------------------
+# 多子图防文字重叠公共工具
+# --------------------------------------------------------------------------
+def _ensure_bbox_renderer(fig):
+    """确保 Figure 已挂 Agg 画布并完成一次布局，返回 renderer。"""
+    try:
+        canvas = getattr(fig, "canvas", None)
+        if canvas is None or not hasattr(canvas, "get_renderer"):
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            FigureCanvasAgg(fig)
+        fig.canvas.draw()
+        return fig.canvas.get_renderer()
+    except Exception:                                   # noqa: BLE001
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        FigureCanvasAgg(fig)
+        fig.canvas.draw()
+        return fig.canvas.get_renderer()
+
+
+def _text_bbox(text_obj, renderer):
+    """取一个 Text 的显示坐标包围盒；不可见或空文本返回 None。"""
+    try:
+        if text_obj is None or not text_obj.get_visible():
+            return None
+        if not str(text_obj.get_text() or "").strip():
+            return None
+        bbox = text_obj.get_window_extent(renderer)
+        if bbox is None or bbox.width <= 0 or bbox.height <= 0:
+            return None
+        return bbox
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def _collect_layout_items(fig, renderer):
+    """收集用于重叠检测的文字/卡片包围盒条目。"""
+    items = []  # [(owner_key, label, bbox, kind, is_summary)]
+
+    def _add(owner, label, text_obj, kind, is_summary=False):
+        bb = _text_bbox(text_obj, renderer)
+        if bb is not None:
+            items.append((owner, label, bb, kind, is_summary))
+
+    for idx, ax in enumerate(fig.axes):
+        is_summary = (ax.get_label() == "summary")
+        owner = "summary[%d]" % idx if is_summary else "axes[%d]" % idx
+        if is_summary:
+            for ti, txt in enumerate(getattr(ax, "texts", [])):
+                _add(owner, "%s.text[%d] %r" % (owner, ti,
+                                                str(txt.get_text() or "")[:24]),
+                     txt, "summary_text", True)
+            for pi, patch in enumerate(getattr(ax, "patches", [])):
+                try:
+                    if not patch.get_visible():
+                        continue
+                    bb = patch.get_window_extent(renderer)
+                    if bb is not None and bb.width > 0 and bb.height > 0:
+                        items.append((owner, "%s.card[%d]" % (owner, pi), bb,
+                                      "summary_card", True))
+                except Exception:                       # noqa: BLE001
+                    continue
+            continue
+
+        _add(owner, "%s.ylabel" % owner, ax.yaxis.label, "ylabel")
+        _add(owner, "%s.xlabel" % owner, ax.xaxis.label, "xlabel")
+        for tname in ("title", "_left_title", "_right_title"):
+            t = getattr(ax, tname, None)
+            if t is not None:
+                _add(owner, "%s.%s" % (owner, tname.lstrip("_")), t, "title")
+        try:
+            for ti, tick in enumerate(ax.get_xticklabels()):
+                _add(owner, "%s.xtick[%d] %r" % (owner, ti,
+                                                 str(tick.get_text() or "")[:16]),
+                     tick, "xticklabel")
+        except Exception:                               # noqa: BLE001
+            pass
+        try:
+            for ti, tick in enumerate(ax.get_yticklabels()):
+                _add(owner, "%s.ytick[%d] %r" % (owner, ti,
+                                                 str(tick.get_text() or "")[:16]),
+                     tick, "yticklabel")
+        except Exception:                               # noqa: BLE001
+            pass
+
+    fig_texts = list(getattr(fig, "texts", []))
+    for ti, txt in enumerate(fig_texts):
+        _add("fig_text[%d]" % ti, "fig_text[%d] %r" % (
+            ti, str(txt.get_text() or "")[:24]), txt, "fig_text")
+    suptitle = getattr(fig, "_suptitle", None)
+    # suptitle 通常已由 fig.suptitle() 追加进 fig.texts，避免重复计入自交叠
+    if suptitle is not None and suptitle not in fig_texts:
+        _add("suptitle", "suptitle %r" % str(suptitle.get_text() or "")[:24],
+             suptitle, "suptitle")
+    return items
+
+
+def check_text_overlaps(fig) -> List[Tuple[str, str]]:
+    """
+    检查图中不同/相邻文本包围盒是否存在显著交叠。
+
+    覆盖每个坐标轴的 ylabel / xlabel / title / xticklabels / yticklabels，
+    以及底部摘要卡片（背景框与文字）和 fig.text / suptitle。返回
+    ``(名称A, 名称B)`` 列表；空列表表示布局无文字黏连。
+    """
+    renderer = _ensure_bbox_renderer(fig)
+    items = _collect_layout_items(fig, renderer)
+    overlaps: List[Tuple[str, str]] = []
+    tol = 1.0  # 像素：仅把显著交叠（>1px）判为问题，避免抗锯齿边缘误报
+    for i in range(len(items)):
+        owner_a, label_a, bb_a, kind_a, sum_a = items[i]
+        for j in range(i + 1, len(items)):
+            owner_b, label_b, bb_b, kind_b, sum_b = items[j]
+            # 同一摘要卡片内的背景框与文字是包含关系，不算文字压叠
+            if owner_a == owner_b and sum_a and sum_b:
+                continue
+            try:
+                x0 = max(bb_a.x0, bb_b.x0)
+                x1 = min(bb_a.x1, bb_b.x1)
+                y0 = max(bb_a.y0, bb_b.y0)
+                y1 = min(bb_a.y1, bb_b.y1)
+            except Exception:                           # noqa: BLE001
+                continue
+            if (x1 - x0) > tol and (y1 - y0) > tol:
+                overlaps.append((label_a, label_b))
+    return overlaps
+
+
+def ensure_multi_axes_layout(fig, axes, *, measure: bool = True):
+    """
+    公共多子图防文字重叠助手：
+
+    1. 统一对齐所有绘图坐标轴的 Y 轴标签；
+    2. `measure=True` 时测量左边距与相邻坐标轴文字包围盒，必要时向右平移
+       或压缩高度，确保多子图横纵坐标文字不黏连。
+    """
+    plot_axes = [a for a in (axes or []) if a is not None]
+    if not plot_axes:
+        return fig
+    try:
+        fig.align_ylabels(plot_axes)
+    except Exception:                                   # noqa: BLE001
+        pass
+    if not measure:
+        return fig
+
+    renderer = _ensure_bbox_renderer(fig)
+    # 1) 修复 Y 轴标签超出画布左边界
+    try:
+        leftmost = None
+        for ax in plot_axes:
+            for txt in (ax.yaxis.label,):
+                bb = _text_bbox(txt, renderer)
+                if bb is not None and (leftmost is None or bb.x0 < leftmost):
+                    leftmost = bb.x0
+            for tick in ax.get_yticklabels():
+                bb = _text_bbox(tick, renderer)
+                if bb is not None and (leftmost is None or bb.x0 < leftmost):
+                    leftmost = bb.x0
+        fig_x0 = float(fig.bbox.x0)
+        if leftmost is not None and leftmost < fig_x0 + 1.0:
+            delta = (fig_x0 + 3.0 - leftmost) / max(1.0, float(fig.bbox.width))
+            for ax in plot_axes:
+                pos = ax.get_position()
+                if pos.width > delta + 0.05:
+                    ax.set_position([pos.x0 + delta, pos.y0,
+                                     pos.width - delta, pos.height])
+    except Exception:                                   # noqa: BLE001
+        pass
+
+    # 2) 若相邻子图仍有显著重叠，迭代压缩上方轴高度留出间隙
+    for _ in range(8):
+        if not check_text_overlaps(fig):
+            break
+        changed = False
+        try:
+            renderer = fig.canvas.get_renderer()
+        except Exception:                               # noqa: BLE001
+            renderer = _ensure_bbox_renderer(fig)
+        ordered = sorted(plot_axes, key=lambda a: a.get_position().y1,
+                         reverse=True)
+        for upper, lower in zip(ordered, ordered[1:]):
+            pu, pl = upper.get_position(), lower.get_position()
+            # 只处理上下排列且水平重叠的坐标轴
+            if min(pu.x1, pl.x1) - max(pu.x0, pl.x0) <= 0.05:
+                continue
+            tu = upper.get_tightbbox(renderer)
+            tl = lower.get_tightbbox(renderer)
+            if tu is None or tl is None:
+                continue
+            if tu.y0 < tl.y1 + 2.0 and pu.height > 0.06:
+                shrink = min(0.06, pu.height * 0.12)
+                new_h = max(0.05, pu.height - shrink)
+                upper.set_position([pu.x0, pu.y1 - new_h, pu.width, new_h])
+                changed = True
+        try:
+            fig.align_ylabels(plot_axes)
+        except Exception:                               # noqa: BLE001
+            pass
+        if not changed:
+            break
+        try:
+            fig.canvas.draw()
+        except Exception:                               # noqa: BLE001
+            break
+    return fig
+
+
+def layout_multi_axes(fig, axes, **kwargs):
+    """`ensure_multi_axes_layout` 的兼容别名（供调用方按规格命名使用）。"""
+    return ensure_multi_axes_layout(fig, axes, **kwargs)
+
+
+def assert_no_label_overlap(fig) -> bool:
+    """测试与验收辅助：检测到文字包围盒重叠时抛出 AssertionError。"""
+    overlaps = check_text_overlaps(fig)
+    if overlaps:
+        detail = "\n".join("  %s <-> %s" % pair for pair in overlaps[:30])
+        raise AssertionError("检测到 %d 处文字包围盒重叠：\n%s"
+                             % (len(overlaps), detail))
+    return True
 
 
 # --------------------------------------------------------------------------
