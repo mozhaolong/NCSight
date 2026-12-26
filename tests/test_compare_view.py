@@ -2,7 +2,7 @@
 """
 双图对比工作台与画布交互回归测试（离屏）
 ========================================
-覆盖 P2-T4 契约：
+覆盖双图卷帘对比契约：
   * CompareView 载入单日带云 SST 与 8 日去云合成 SST，在 swipe / side_by_side / diff 间切换
   * 卷帘比例钳位与滑块/百分比双向联动，拖动不重绘 matplotlib
   * swap 互换标签与数据；export_image 在 swipe / diff 模式写出非空 PNG

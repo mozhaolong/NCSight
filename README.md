@@ -26,14 +26,21 @@ NCSight 保留了 Panoply 最核心的那套「数据 → 切片 → 投影 → 
 - **2,580 文件时序工业化**：支持 `qual_sst` 质量过滤、最低有效覆盖率阈值、多进程并行、JSONL 断点续跑缓存、列表虚拟化（3,000 文件毫秒级加载）与时序 CSV / 完整 14 项指标报告导出（GUI + CLI `--out-csv` / `--out-report`）
 - **双图卷帘对比与可取消任务中心**：提供 `swipe` 卷帘拖动、`side_by_side` 防黏连并排、`diff` 差值图 `B−A` 三种模式；非模态可取消任务条 + 中文脱敏错误 + 画布滚轮以光标为中心缩放与右键菜单
 - **出图提速与多图防文字黏连**：规则 PlateCarree 网格走 `imshow` 快车道 + 线程安全 LRU 场缓存（4320×8640 渲染提速 ~6.6×，改色表 ~0.29s 秒出）；多面板时序诊断图采用独立多列卡片与智能折行/短日期格式，零文字重叠
-- **场景预设全入口与全栈 P0 止血**：GUI 顶部场景预设一键栏 + CLI `--preset`/`--spec` 预设解析、修复 `DataPanel` 切片重建、`NaT` 过滤、批量 `--over-dim` 防覆盖、`build_exe.py` / `release.py` 发布门禁加固，新增至 **466 项**回归测试（465 passed, 1 skipped）
+- **场景预设与全栈稳定性**：GUI 顶部场景预设一键栏 + CLI `--preset`/`--spec` 预设解析、修复 `DataPanel` 切片重建、`NaT` 过滤、批量 `--over-dim` 防覆盖、`build_exe.py` / `release.py` 发布校验加固，新增至 **477 项**回归测试（476 passed, 1 skipped）
 
 ---
 
 ## 下载与安装
 
 **普通用户（推荐）** —— 到 **[Releases](https://github.com/mozhaolong/NCSight/releases)** 下载
-`NCSight-<版本>-win64.zip`，解压后双击 `NCSight.exe`。**不需要装 Python，也不需要 conda。**
+`NCSight-0.7.5-Setup.exe`，双击后按安装向导点击「下一步」即可完成安装：
+
+- **无需安装 Python / conda**，一键安装即可使用；
+- 支持创建桌面快捷方式与开始菜单快捷方式（开始菜单中包含 NCSight 海视与卸载入口）；
+- 可在 Windows 控制面板中标准卸载；
+- 默认当前用户安装，无需管理员权限，也支持按需为所有用户安装。
+
+也提供免安装压缩包 `NCSight-<版本>-win64.zip`，解压后双击 `NCSight.exe` 即可运行：
 
 ```text
 NCSight/
@@ -59,7 +66,6 @@ ncsight timeseries "./data/*.nc" -o trend.png \
 - [时序分析使用指南](docs/时序分析使用指南.md)
 - [更新日志](CHANGELOG.md)
 - [第三方组件与许可说明](THIRD_PARTY.md)
-- 项目治理入口（engineering）：[docs/README.md](docs/README.md) · [CHANGELOG.md](CHANGELOG.md) · `docs/` · `docs/`
 
 ---
 
@@ -78,11 +84,14 @@ ncsight timeseries "./data/*.nc" -o trend.png \
 ## 从源码打包成 exe
 
 ```bash
-python scripts/build_exe.py           # 生成图标 + 打包 + 自动自检
-python scripts/build_exe.py --clean   # 先清理再打包
+python scripts/build_exe.py                # 生成图标 + 打包 + 自动自检
+python scripts/build_exe.py --clean        # 先清理再打包
+python scripts/build_exe.py --installer    # 打包并生成 Windows 一键安装程序
 ```
 
-产物在 `dist/NCSight/`。打包完成后会**自动跑一次 exe 自检**
+产物在 `dist/NCSight/`；加上 `--installer` 后会调用 Inno Setup 6 生成
+`dist/NCSight-0.7.5-Setup.exe`（需要本机安装 Inno Setup 6，或通过 `INNO_ISCC`
+环境变量指定 `ISCC.exe`）。打包完成后会**自动跑一次 exe 自检**
 （离屏把「Qt 插件 → 离线底图 → 打开数据 → 出图 → 存盘」整条链路验一遍），
 比手工双击试错靠谱得多。也可以随时手动自检：
 
@@ -106,7 +115,7 @@ ncsight info  data.nc                                            # 看数据结�
 ncsight plot  data.nc -v sst --projection Robinson -o sst.png    # 出图
 ncsight batch ./ncdata -o ./figures --format pdf                 # 批量出图
 
-# Phase 2：多文件 8 日/月空间合成去云地图（后台可取消的是 GUI；CLI 直接输出）
+# 多文件 8 日/月空间合成去云地图（后台可取消的是 GUI；CLI 直接输出）
 ncsight composite "./ncdata/*.nc" -v sst --period 8d --stat mean -o composite_8d.png
 
 # 时序工业化：质量过滤 / 缺失率阈值 / 多进程 / 断点续跑缓存 / CSV 与完整指标报告
@@ -214,6 +223,7 @@ ncsight/
 │       ├── task_center.py    可取消任务条、脱敏错误与虚拟化列表模型
 │       ├── dialogs.py        导出/动画/批量/合成/进度/关于
 │       └── panels/           数据 · 色标 · 地图 · 筛选分析 · 版式 · 时序
+├── packaging/                PyInstaller 入口与 Inno Setup 安装脚本
 ├── docs/                     文档（使用说明 / 时序分析指南 / 截图）
 ├── scripts/release.py        版本发布辅助
 ├── tests/                    自包含测试（现场生成迷你 nc，不依赖真实数据）
@@ -262,7 +272,7 @@ ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
     --out-csv series.csv --out-report indicators.md
 ```
 
-### Phase 2 时序工业化与完整导出
+### 时序工业化与完整导出
 
 - **质量与覆盖率过滤**：GUI「时序分析」面板与 CLI 均支持 `--quality-var`（如 `qual_sst`）、`--quality-accept`（如 `0:1` / `0:2`）、`--min-valid-fraction`（如 `0.3` 表示有效像元不足 30% 的时次按缺测处理）。
 - **多进程与断点续跑缓存**：`--workers N` 使用 `ProcessPoolExecutor` 并行读取与统计（Windows `spawn` 安全）；GUI 勾选「启用断点续跑缓存」或 CLI `--cache <路径>` 后按 `文件 + mtime + size + 参数哈希` 持久化 JSONL 缓存，中断后可续跑。
@@ -314,7 +324,7 @@ ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
 
 - 图幅预设按期刊要求：单栏 8.3 cm / 双栏 17.1 cm
 
-### 分析（M3 + Phase 2）
+### 分析（掩膜、距平与多日合成）
 - **GUI / CLI 开箱可用**：掩膜（抹掉陆地、质量标记过滤、数值区间过滤、Shapefile 圈定研究区）、距平（GUI 分析菜单 / 快捷图型）、U/V 矢量合成（GUI 分析菜单 / 矢量图型）、区域平均时间序列、**多文件空间合成去云（GUI 分析菜单 `多日合成去云…` / CLI `ncsight composite`，8 日 / 月平均 / 全量）**、**完整 14 项时序科学指标与工业化过滤/并行/续跑缓存**
 - **双图对比**：`CompareView` 双图卷帘（swipe）/ 防黏连并排（side_by_side）/ 差值 B−A（diff）三模式工作台
 - **Python Core API 可用（尚未在 GUI / CLI 开放独立菜单或子命令）**：沿任意维度合成（`Analyzer.composite`，mean/min/max/std/median）、高斯平滑（`smooth`）、梯度强度/锋面检测（`gradient_magnitude`）
@@ -327,7 +337,7 @@ ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
 - 一键复制到剪贴板
 - 绘图配置 `.plot.yaml`（可进版本管理）
 
-### 性能（Phase 2）
+### 性能优化
 - **规则经纬网格 `imshow` 快车道**：PlateCarree 规则 1D 单调网格直接 `imshow(..., extent, aspect="equal")`，不再建数千万四边形；非均匀或 2D 曲线网格自动回退 `pcolormesh`。
 - **线程安全 LRU 场缓存**：`ncsight/core/cache.py` 按键 `(绝对路径, mtime_ns, size, 变量, 切片, bbox, 格点上限, 掩膜)` 缓存场数据与降采样结果，调色标/标题/范围/等值线秒出。
 - **流式低内存合成与列表虚拟化**：空间合成逐文件累加不堆叠全球场；`median` 超阈值自动统一步长降采样并告警；2,580+ 文件列表毫秒级加载；`export_grid_csv` 分块流式写出并保留 8 位有效数字。
@@ -367,7 +377,7 @@ python -m pytest -q
 - OBPG 风格的**交错存储** `palette` 变量
 - 纬度递减（与真实 L3 产品一致）
 - 完整的 CF 属性
-- 以及 `tests/test_regressions.py`、`tests/test_phase2_integration.py` 等 P0/P1、GUI 对话框、Phase 1 与 Phase 2 端到端集成回归测试（当前全量 466 项测试：465 passed / 1 skipped）
+- 以及 `tests/test_regressions.py`、`tests/test_phase2_integration.py` 等端到端集成回归测试（当前全量 477 项测试：476 passed / 1 skipped）
 
 所以这几个最容易出错的点都被回归测试钉住了。
 
@@ -443,10 +453,6 @@ python scripts/release.py check
 
 提交信息建议用 [Conventional Commits](https://www.conventionalcommits.org/)
 （`feat:` / `fix:` / `refactor:` / `docs:` / `test:` / `release:`）。
-
-**engineering 项目入口**：开工前请依次阅读 [docs/README.md](docs/README.md)（入口规则与红线）、
-[CHANGELOG.md](CHANGELOG.md)（阶段范围冻结与验收）、`docs/activeContext.md`（当前上下文）
-与 `docs/`（相关规格）；过程产物统一放在 `.agent-runs/`，历史文档见 `docs/archive/`。
 
 CI 会在 Linux 与 Windows、Python 3.10 与 3.12 上跑测试，运行 `ruff check`，
 并通过 `minimal-deps` 任务验证最小核心依赖（无 GUI / 无 cartopy）可用：

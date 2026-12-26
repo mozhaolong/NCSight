@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import time
@@ -236,9 +237,8 @@ class TestBuildExeMain:
     def test_无本机硬编码路径且支持sample参数(self, monkeypatch, tmp_path, capsys):
         source = open(os.path.join(ROOT, "scripts", "build_exe.py"),
                       "r", encoding="utf-8").read()
-        assert "bigcreation" not in source
-        assert "sample_data" not in source
-        assert "E:\\" not in source
+        assert "private_dataset" not in source
+        assert not re.search(r"[A-Za-z]:\\\\[^\"'\n]*\.nc\b", source)
         assert not hasattr(build_exe, "DEFAULT_DATASET")
 
         self._prepare(monkeypatch, tmp_path)
@@ -263,6 +263,171 @@ class TestBuildExeMain:
         assert seen["sample_path"] == str(sample)
         assert seen["exe"].endswith("NCSight.exe")
         capsys.readouterr()
+
+    def test_installer参数调用构建安装包并返回0(self, monkeypatch, tmp_path, capsys):
+        self._prepare(monkeypatch, tmp_path)
+        monkeypatch.setattr(build_exe, "read_version", lambda: "0.7.5")
+        monkeypatch.setattr(build_exe, "run_selftest", lambda *a, **k: build_exe.SelftestResult(True, n_ok=1))
+        called = {}
+
+        def fake_build(version, dist_dir, out_dir):
+            called["version"] = version
+            called["dist_dir"] = dist_dir
+            called["out_dir"] = out_dir
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, "NCSight-%s-Setup.exe" % version)
+            with open(path, "wb") as fh:
+                fh.write(b"setup")
+            return path
+
+        monkeypatch.setattr(build_exe, "build_installer", fake_build)
+        rc = build_exe.main(["--installer"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert called["version"] == "0.7.5"
+        assert called["out_dir"] == str(tmp_path / "dist")
+        assert "安装程序已生成" in out
+
+    def test_installer构建失败返回非0(self, monkeypatch, tmp_path, capsys):
+        self._prepare(monkeypatch, tmp_path)
+        monkeypatch.setattr(build_exe, "read_version", lambda: "0.7.5")
+        monkeypatch.setattr(build_exe, "run_selftest", lambda *a, **k: build_exe.SelftestResult(True, n_ok=1))
+
+        def fail_build(version, dist_dir, out_dir):
+            raise RuntimeError("未找到 Inno Setup 6 编译器")
+
+        monkeypatch.setattr(build_exe, "build_installer", fail_build)
+        rc = build_exe.main(["--installer"])
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "构建安装包失败" in out
+
+
+class TestInnoInstaller:
+    def test_优先使用INNO_ISCC环境变量(self, monkeypatch, tmp_path):
+        fake = tmp_path / "ISCC.exe"
+        fake.write_text("fake", encoding="utf-8")
+        monkeypatch.setenv("INNO_ISCC", str(fake))
+        monkeypatch.setattr(build_exe.shutil, "which", lambda *_: None)
+        assert build_exe.find_inno_compiler() == str(fake)
+
+    def test_从PATH查找ISCC(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("INNO_ISCC", raising=False)
+        fake = tmp_path / "ISCC.exe"
+
+        def fake_which(name):
+            return str(fake) if name.lower() == "iscc.exe" else None
+
+        monkeypatch.setattr(build_exe.shutil, "which", fake_which)
+        assert build_exe.find_inno_compiler() == str(fake)
+
+    def test_按常见路径顺序搜索ISCC(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("INNO_ISCC", raising=False)
+        monkeypatch.setattr(build_exe.shutil, "which", lambda *_: None)
+        fake = tmp_path / "InnoSetup6" / "ISCC.exe"
+        fake.parent.mkdir()
+        fake.write_text("fake", encoding="utf-8")
+        monkeypatch.setattr(build_exe, "INNO_SEARCH_PATHS",
+                            (str(tmp_path / "missing.exe"), str(fake)))
+        assert build_exe.find_inno_compiler() == str(fake)
+
+    def test_找不到ISCC返回None(self, monkeypatch):
+        monkeypatch.delenv("INNO_ISCC", raising=False)
+        monkeypatch.setattr(build_exe.shutil, "which", lambda *_: None)
+        monkeypatch.setattr(build_exe, "INNO_SEARCH_PATHS", ())
+        assert build_exe.find_inno_compiler() is None
+
+    def test_build_installer传递定义参数并校验产物(self, monkeypatch, tmp_path):
+        dist_dir = tmp_path / "dist" / "NCSight"
+        dist_dir.mkdir(parents=True)
+        out_dir = tmp_path / "dist"
+        compiler = tmp_path / "ISCC.exe"
+        compiler.write_text("fake", encoding="utf-8")
+        monkeypatch.setattr(build_exe, "find_inno_compiler", lambda: str(compiler))
+        seen = {}
+
+        def fake_run(cmd, cwd=None, **kwargs):
+            seen["cmd"] = list(cmd)
+            seen["cwd"] = cwd
+            setup = out_dir / "NCSight-9.9.9-Setup.exe"
+            setup.write_bytes(b"setup-binary")
+            return 0
+
+        monkeypatch.setattr(build_exe, "run", fake_run)
+        got = build_exe.build_installer("9.9.9", str(dist_dir), str(out_dir))
+        assert got == str(out_dir / "NCSight-9.9.9-Setup.exe")
+        cmd = seen["cmd"]
+        assert cmd[0] == str(compiler)
+        assert "/DAppVersion=9.9.9" in cmd
+        assert ("/DSourceDir=%s" % dist_dir) in cmd
+        assert ("/DOutputDir=%s" % out_dir) in cmd
+        assert cmd[-1].endswith(os.path.join("packaging", "installer.iss"))
+        assert seen["cwd"] == build_exe.ROOT
+
+    def test_build_installer缺少编译器报错(self, monkeypatch):
+        monkeypatch.setattr(build_exe, "find_inno_compiler", lambda: None)
+        with pytest.raises(RuntimeError, match="Inno Setup"):
+            build_exe.build_installer("0.7.5", "dist/NCSight", "dist")
+
+    def test_build_installer编译失败报错(self, monkeypatch, tmp_path):
+        dist_dir = tmp_path / "dist" / "NCSight"
+        dist_dir.mkdir(parents=True)
+        compiler = tmp_path / "ISCC.exe"
+        compiler.write_text("fake", encoding="utf-8")
+        monkeypatch.setattr(build_exe, "find_inno_compiler", lambda: str(compiler))
+        monkeypatch.setattr(build_exe, "run", lambda *a, **k: 2)
+        with pytest.raises(RuntimeError, match="编译失败"):
+            build_exe.build_installer("0.7.5", str(dist_dir), str(tmp_path / "dist"))
+
+    def test_build_installer产物缺失或为空报错(self, monkeypatch, tmp_path):
+        dist_dir = tmp_path / "dist" / "NCSight"
+        dist_dir.mkdir(parents=True)
+        out_dir = tmp_path / "dist"
+        compiler = tmp_path / "ISCC.exe"
+        compiler.write_text("fake", encoding="utf-8")
+        monkeypatch.setattr(build_exe, "find_inno_compiler", lambda: str(compiler))
+        monkeypatch.setattr(build_exe, "run", lambda *a, **k: 0)
+        with pytest.raises(RuntimeError, match="未生成有效"):
+            build_exe.build_installer("0.7.5", str(dist_dir), str(out_dir))
+
+        setup = out_dir / "NCSight-0.7.5-Setup.exe"
+        setup.write_bytes(b"")
+        with pytest.raises(RuntimeError, match="未生成有效"):
+            build_exe.build_installer("0.7.5", str(dist_dir), str(out_dir))
+
+    def test_installer_iss语法结构完整(self):
+        iss_path = os.path.join(ROOT, "packaging", "installer.iss")
+        with open(iss_path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+        required = [
+            "OutputBaseFilename=NCSight-{#AppVersion}-Setup",
+            "PrivilegesRequired=lowest",
+            "PrivilegesRequiredOverridesAllowed=dialog",
+            "SetupIconFile=..\\NCSight.ico",
+            "UninstallDisplayIcon={app}\\NCSight.exe",
+            "LicenseFile=..\\LICENSE",
+            "Compression=lzma2/normal",
+            "SolidCompression=yes",
+            "Source: \"{#SourceDir}\\*\"",
+            "recursesubdirs",
+            "THIRD_PARTY.md",
+            "README.md",
+            "Default.isl",
+            "ChineseSimplified.isl",
+            "desktopicon",
+            "checkedonce",
+            "addtopath",
+            "HKCU",
+            "Environment",
+            "{group}\\NCSight 海视",
+            "{autodesktop}\\NCSight 海视",
+            "立即运行 NCSight 海视",
+            "NeedsAddPath",
+        ]
+        for item in required:
+            assert item in text, "installer.iss 缺少：%s" % item
+        # 默认目录直接使用 {autopf}，普通用户模式下由 Inno 自动映射到用户程序目录
+        assert "DefaultDirName={autopf}\\NCSight" in text
 
 
 # ==========================================================================

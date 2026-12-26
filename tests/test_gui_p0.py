@@ -2,7 +2,7 @@
 """
 GUI P0 止血回归测试（离屏）
 ===========================
-覆盖 Phase 1 R4 的核心契约：
+覆盖场景预设栏与高频交互修复的核心契约：
   * 场景预设栏加载内置 6 套预设并应用（保留当前变量/切片、清理不匹配色标标题）
   * DataPanel 切变量重建维度切片控件、清理不兼容 select、字符串 select 安全兜底
   * 非法 bbox 给出内联提示
@@ -136,7 +136,7 @@ class TestPresetBar:
         assert win._spec.cmap == "thermal"
         assert win._spec.projection == "PlateCarree"
         assert win._spec.bbox == [100.0, 170.0, -5.0, 45.0]
-        # T3 已清理预设中硬编码 SST 标题（null），应用后保持自动适配变量
+        # 预设已清理硬编码 SST 标题（null），应用后保持自动适配变量
         assert win._spec.colorbar_label is None
 
         # 构造临时预设含硬编码 SST 标签，验证匹配 sst 保留、不匹配 chl 清空

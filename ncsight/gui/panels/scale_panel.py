@@ -315,7 +315,7 @@ class ScalePanel(PanelBase):
             if v1 <= v0:
                 v1 = v0 + 1.0
             spec.vmin, spec.vmax = v0, v1
-        # 兼容并行任务 T2 新增的 fit_data 字段：仅在用户点「贴合数据」后强制
+        # 兼容新增的 fit_data 字段：仅在用户点「贴合数据」后强制
         if hasattr(spec, "fit_data"):
             spec.fit_data = bool(self._fit_requested
                                  and not self.auto_check.isChecked())

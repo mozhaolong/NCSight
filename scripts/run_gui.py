@@ -6,8 +6,8 @@
 直接在当前目录下就能跑（方便还没装包时先试界面）。
 
 用法：
-    <conda_env>\\python.exe scripts\\run_gui.py
-    <conda_env>\\python.exe scripts\\run_gui.py  D:\\data\\sst.nc
+    python scripts/run_gui.py
+    python scripts/run_gui.py path/to/data.nc
 """
 
 from __future__ import annotations
