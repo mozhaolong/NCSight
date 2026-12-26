@@ -39,9 +39,9 @@ class OverlaySpec:
     borders: bool = False
     lakes: bool = False
     rivers: bool = False
-    land: bool = False
+    land: bool = True
     ocean: bool = False
-    resolution: str = "110m"
+    resolution: str = "auto"
     line_color: str = "#3f3f46"
     line_width: float = 0.45
     shapefile: Optional[str] = None          # 自定义边界文件
@@ -96,6 +96,61 @@ def has_offline_basemap(resolution: str = "110m") -> bool:
         if "ne_%s_" % resolution in os.path.basename(p):
             return True
     return False
+
+
+def _warn(warnings: Optional[List[str]], msg: str) -> None:
+    """把诊断提示写入 warnings（去重），不静默吞掉降级信息。"""
+    if warnings is not None and msg and msg not in warnings:
+        warnings.append(msg)
+
+
+def resolve_resolution(resolution: str, bbox_or_extent=None,
+                       warnings: Optional[List[str]] = None) -> str:
+    """
+    自适应选择 Natural Earth 底图精度：
+
+    * 显式传入 "110m" / "50m" / "10m" 时保持兼容；
+    * "auto"（默认）按视野最大经纬度跨度选择：
+      跨度 > 90° → 110m，25° < 跨度 ≤ 90° → 50m，≤ 25° → 10m；
+    * 若本地离线缓存缺少目标精度，平滑降级到可用的较低精度并写入 warning。
+    """
+    req = str(resolution or "auto").strip().lower()
+    valid = ("110m", "50m", "10m")
+    if req in valid:
+        chosen = req
+    else:
+        # 解析 bbox / extent 的跨度
+        span = 360.0
+        try:
+            if bbox_or_extent is not None and len(bbox_or_extent) == 4:
+                b0, b1 = float(bbox_or_extent[0]), float(bbox_or_extent[1])
+                b2, b3 = float(bbox_or_extent[2]), float(bbox_or_extent[3])
+                lon_span = (b1 + 360.0 - b0) if b1 < b0 else abs(b1 - b0)
+                lat_span = abs(b3 - b2)
+                span = max(lon_span, lat_span)
+        except Exception:                               # noqa: BLE001
+            span = 360.0
+        if span > 90.0:
+            chosen = "110m"
+        elif span > 25.0:
+            chosen = "50m"
+        else:
+            chosen = "10m"
+
+    # 本地离线缓存缺少高精度文件时，按 10m → 50m → 110m 降级
+    if chosen in ("50m", "10m") and not has_offline_basemap(chosen):
+        order = ["110m", "50m", "10m"]
+        lower = [r for r in order if order.index(r) < order.index(chosen)]
+        fallback = None
+        for r in reversed(lower):
+            if has_offline_basemap(r):
+                fallback = r
+                break
+        if fallback and fallback != chosen:
+            _warn(warnings,
+                  "本地离线底图缺少 %s 精度，已自动降级为 %s" % (chosen, fallback))
+            chosen = fallback
+    return chosen
 
 
 # --------------------------------------------------------------------------
@@ -304,7 +359,8 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
 
 
 def add_land_ocean_polys(ax, spec: OverlaySpec, src_crs=None,
-                         bbox=None, zorder: int = 1) -> None:
+                         bbox=None, zorder: int = 1,
+                         warnings: Optional[List[str]] = None) -> None:
     """
     用 pyshp + PolyCollection 填充陆地/海洋（不创建 pyproj CRS，工作线程安全）。
     """
@@ -313,27 +369,35 @@ def add_land_ocean_polys(ax, spec: OverlaySpec, src_crs=None,
     try:
         from matplotlib.collections import PolyCollection
         from ncsight import style
-    except Exception:                                   # noqa: BLE001
+    except Exception as exc:                            # noqa: BLE001
+        _warn(warnings, "陆地/海洋底图初始化失败，已跳过：%s: %s"
+              % (type(exc).__name__, exc))
         return
 
+    res = resolve_resolution(spec.resolution, bbox, warnings=warnings)
     tol = view_tolerance(bbox)
     layers = []
     if spec.ocean:
-        layers.append(("ocean", style.COLORS["ocean"]))
+        layers.append(("ocean", style.COLORS["ocean"], "海洋"))
     if spec.land:
-        layers.append(("land", style.COLORS["land"]))
+        layers.append(("land", style.COLORS["land"], "陆地"))
 
-    for name, color in layers:
+    for name, color, label in layers:
         try:
-            polys = natural_earth_segments(spec.resolution, "physical", name)
+            polys = natural_earth_segments(res, "physical", name)
             polys = clip_segments(polys, bbox, tol=tol)
             if not polys:
+                _warn(warnings,
+                      "未能加载%s底图（Natural Earth %s），已跳过填充"
+                      % (label, res))
                 continue
             kw = dict(facecolors=color, edgecolors="none", zorder=zorder)
             if src_crs is not None:
                 kw["transform"] = src_crs
             ax.add_collection(PolyCollection(polys, **kw))
-        except Exception:                               # noqa: BLE001
+        except Exception as exc:                        # noqa: BLE001
+            _warn(warnings, "%s底图绘制失败，已跳过：%s: %s"
+                  % (label, type(exc).__name__, exc))
             continue
 
 
@@ -348,7 +412,8 @@ def add_overlays(ax, spec: OverlaySpec, bbox=None) -> None:
     add_overlays_plain(ax, spec, bbox=bbox)
 
 
-def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
+def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None,
+                           warnings: Optional[List[str]] = None) -> None:
     """
     给投影图（cartopy GeoAxes）叠加底图。
 
@@ -373,16 +438,24 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
         layers.append(("physical", "rivers_lake_centerlines",
                        spec.line_width * 0.6, "#6b7280"))
 
+    res = resolve_resolution(spec.resolution, bbox, warnings=warnings)
     tol = view_tolerance(bbox)
     for category, name, width, color in layers:
         segs = clip_segments(
-            natural_earth_segments(spec.resolution, category, name), bbox,
+            natural_earth_segments(res, category, name), bbox,
             tol=tol)
         if not segs:
+            _warn(warnings,
+                  "未能加载%s底图（Natural Earth %s），已跳过"
+                  % (name, res))
             continue
-        ax.add_collection(LineCollection(
-            segs, colors=color, linewidths=width, capstyle="round",
-            transform=src_crs, zorder=6))
+        try:
+            ax.add_collection(LineCollection(
+                segs, colors=color, linewidths=width, capstyle="round",
+                transform=src_crs, zorder=6))
+        except Exception as exc:                        # noqa: BLE001
+            _warn(warnings, "%s底图绘制失败，已跳过：%s: %s"
+                  % (name, type(exc).__name__, exc))
 
     if spec.shapefile:
         try:
@@ -393,11 +466,13 @@ def add_overlays_projected(ax, spec: OverlaySpec, src_crs, bbox=None) -> None:
                     polys, colors=spec.shapefile_color,
                     linewidths=spec.shapefile_width,
                     transform=src_crs, zorder=7))
-        except Exception:                               # noqa: BLE001
-            pass
+        except Exception as exc:                        # noqa: BLE001
+            _warn(warnings, "自定义边界文件叠加失败，已跳过：%s: %s"
+                  % (type(exc).__name__, exc))
 
 
-def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
+def add_overlays_plain(ax, spec: OverlaySpec, bbox=None,
+                       warnings: Optional[List[str]] = None) -> None:
     """
     在普通 matplotlib Axes 上画海岸线。用于等距圆柱投影的快速路径。
     直接通过 pyshp 读取 Natural Earth / 自定义 shapefile，不触发 pyproj CRS。
@@ -418,12 +493,16 @@ def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
         layers.append(("physical", "rivers_lake_centerlines",
                        spec.line_width * 0.6, "#6b7280"))
 
+    res = resolve_resolution(spec.resolution, bbox, warnings=warnings)
     tol = view_tolerance(bbox)
     for category, name, width, color in layers:
         # 统一走 pyshp 读取（缓存 + 不在工作线程里创建 pyproj CRS）
-        segs = natural_earth_segments(spec.resolution, category, name)
+        segs = natural_earth_segments(res, category, name)
         segs = clip_segments(segs, bbox, tol=tol)
         if not segs:
+            _warn(warnings,
+                  "未能加载%s底图（Natural Earth %s），已跳过"
+                  % (name, res))
             continue
         # ★ 用 LineCollection 一次画完，而不是每条折线一个 ax.plot ★
         # 110m 海岸线有一千多条线段；逐条 plot 会产生上千个 Line2D 对象，
@@ -449,8 +528,9 @@ def add_overlays_plain(ax, spec: OverlaySpec, bbox=None) -> None:
                 ax.add_collection(LineCollection(
                     polys, colors=spec.shapefile_color,
                     linewidths=spec.shapefile_width, zorder=7))
-        except Exception:                               # noqa: BLE001
-            pass
+        except Exception as exc:                        # noqa: BLE001
+            _warn(warnings, "自定义边界文件叠加失败，已跳过：%s: %s"
+                  % (type(exc).__name__, exc))
 
 
 def shapefile_geometry(path: str):

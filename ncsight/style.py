@@ -28,10 +28,11 @@ COLORS = {
     "spine": "#d1d5db",        # 坐标轴框线
     "accent": "#2563eb",       # 强调色（界面与高亮）
     "accent_soft": "#eff6ff",
-    "land": "#f5f5f4",
-    "ocean": "#f8fafc",
+    "land": "#dfe4ea",         # 陆地：中浅灰，与海洋/云洞底色清晰分层
+    "ocean": "#f4f7fa",        # 海洋/云洞底色：极淡冷灰白
     "coastline": "#3f3f46",
     "bad": "#dc2626",
+    "bad_fill": "#f4f6f9",     # 数据缺测填充色（非地图/无陆地叠加时）
 }
 
 # 界面用中性色（GUI 也复用这一套，保证图与界面观感一致）

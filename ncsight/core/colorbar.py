@@ -9,8 +9,8 @@ matplotlib 默认的色标是一个带粗黑边框的方块，放在图右边、
 样式一览（`ColorbarSpec.style`）：
 
 ===========  =====================================================
-clean        **默认**。无边框、细灰刻度、小字号、单位并入标题，最轻盈
-outline      极细浅灰边框，适合浅色背景上需要一点点边界感
+clean        **默认**。极细浅灰外框、细灰刻度、小字号、单位并入标题
+outline      细边框，适合浅色背景上需要一点点边界感
 framed       经典细黑边框，接受度最高的"教科书"外观
 minimal      极简：只要色条和几根短刻度，不要任何框与刻度线
 shadow       带一层柔和投影，屏幕展示/PPT 用
@@ -21,7 +21,7 @@ banded       每个色阶之间描一道白线，离散色阶时很有质感
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -46,7 +46,8 @@ STYLE_CATALOG: Dict[str, Tuple[str, str]] = {
 #: 每个样式的具体绘制参数
 STYLE_PARAMS: Dict[str, dict] = {
     "clean": dict(
-        outline=0.0, outline_color="#d1d5db",
+        # 极细浅灰外框，避免浅黄/浅白高端色块融进白色背景
+        outline=0.5, outline_color="#cbd5e1",
         tick_len=2.6, tick_w=0.55, tick_color="#6b7280",
         tick_size=1.0, label_size=1.0,
         extendfrac=0.035, extend_hatch=None,
@@ -159,6 +160,30 @@ def split_label(label: str) -> Tuple[str, str]:
         if 0 <= i < j == len(s) - 1:
             return s[:i].strip(), s[i + 1:j].strip()
     return s, ""
+
+
+def nice_ticks(vmin: float, vmax: float, nbins: int = 7,
+               steps: Optional[Sequence[float]] = None) -> List[float]:
+    """生成人类可读的圆整刻度（如 0, 5, 10, …, 30），过滤到 [vmin, vmax]。"""
+    try:
+        vmin, vmax = float(vmin), float(vmax)
+    except (TypeError, ValueError):
+        return []
+    if not (np.isfinite(vmin) and np.isfinite(vmax)) or vmax <= vmin:
+        return []
+    from matplotlib.ticker import MaxNLocator
+    use_steps = list(steps) if steps else [1, 2, 2.5, 5, 10]
+    try:
+        loc = MaxNLocator(nbins=max(2, int(nbins)), steps=use_steps,
+                          min_n_ticks=3)
+        raw = np.asarray(loc.tick_values(vmin, vmax), dtype="float64")
+    except Exception:                                   # noqa: BLE001
+        return [vmin, vmax]
+    eps = (vmax - vmin) * 1e-9
+    vals = [float(t) for t in raw if vmin - eps <= t <= vmax + eps]
+    if len(vals) < 2:
+        vals = [vmin, vmax]
+    return vals
 
 
 def style_params(style: str) -> dict:
