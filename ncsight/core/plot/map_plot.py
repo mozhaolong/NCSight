@@ -188,16 +188,28 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
 
     geo = fd.x_role is AxisRole.LON or fd.y_role is AxisRole.LAT
     projection = spec.projection or "PlateCarree"
-    use_cartopy = (projection != "PlateCarree") and cartopy_available()
+    cartopy_ok = cartopy_available()
+    try:
+        center_shift = abs(float(spec.lon0 or 0.0)) > 1e-6
+    except (TypeError, ValueError):
+        center_shift = False
+    # PlateCarree 且指定了非零中心经度时，必须交给 cartopy 的
+    # ccrs.PlateCarree(central_longitude=lon0) 统一变换数据、陆地与海岸线，
+    # 绝不能只回绕数据坐标导致海陆错位。
+    use_cartopy = cartopy_ok and (projection != "PlateCarree" or center_shift)
 
     if use_cartopy:
         result = _render_projected(spec, source, fd, cmap, norm, vmin, vmax,
                                    projection, fig, warnings=warnings)
     else:
-        if projection != "PlateCarree" and not cartopy_available():
-            _add_warning(warnings,
-                         "未安装 cartopy，投影 %s 已回退为等距圆柱显示"
-                         % projection)
+        if not cartopy_ok:
+            if projection != "PlateCarree":
+                _add_warning(warnings,
+                             "未安装 cartopy，投影 %s 已回退为等距圆柱显示"
+                             % projection)
+            elif center_shift:
+                _add_warning(warnings,
+                             "中心经度偏移需 cartopy 支持，已保持原始经度显示")
         result = _render_plain(spec, source, fd, cmap, norm, vmin, vmax,
                                geo, fig, ax, warnings=warnings)
     return result
@@ -241,34 +253,12 @@ def _lon_segments(fd, lon0: float, geo: bool):
     """
     返回 [(x, values), ...] 分段列表与 y。
 
-    默认 lon0=0 时保持原坐标不变；指定中心经度时把经度回绕到
-    [-180, 180) 并按大间隙切段，避免把跨缝两侧连成巨型网格单元。
+    普通等距圆柱路径始终保留数据原始经度，不做单边回绕——中心经度偏移
+    由 cartopy PlateCarree(central_longitude=lon0) 统一处理，确保数据、
+    陆地填色、海岸线与刻度天然一致。
     """
     vals = np.ma.masked_invalid(fd.values)
-    x = fd.x
-    try:
-        lon0f = float(lon0 or 0.0)
-    except (TypeError, ValueError):
-        lon0f = 0.0
-    if (geo and abs(lon0f) > 1e-9 and x is not None
-            and np.ndim(x) == 1 and fd.x_role is AxisRole.LON):
-        xa = np.asarray(x, dtype="float64")
-        if xa.size == vals.shape[1]:
-            xw = ((xa - lon0f + 180.0) % 360.0) - 180.0
-            order = np.argsort(xw, kind="mergesort")
-            xs = xw[order]
-            vs = vals[:, order]
-            cuts = [0]
-            for idx in np.where(np.diff(xs) > 180.0)[0] + 1:
-                cuts.append(int(idx))
-            cuts.append(xs.size)
-            segs = []
-            for a, b in zip(cuts[:-1], cuts[1:]):
-                if b > a:
-                    segs.append((xs[a:b], vs[:, a:b]))
-            if segs:
-                return segs, fd.y
-    return [(x, vals)], fd.y
+    return [(fd.x, vals)], fd.y
 
 
 def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
@@ -324,14 +314,9 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
             _add_warning(warnings, "等值线叠加失败，已跳过：%s: %s"
                          % (type(exc).__name__, exc))
 
-    bbox_eff = spec.bbox
-    if (bbox_eff is None and geo and fd.x is not None and fd.y is not None
-            and np.ndim(fd.x) == 1 and np.ndim(fd.y) == 1):
-        try:
-            bbox_eff = [float(np.nanmin(fd.x)), float(np.nanmax(fd.x)),
-                        float(np.nanmin(fd.y)), float(np.nanmax(fd.y))]
-        except Exception:                               # noqa: BLE001
-            bbox_eff = None
+    # 未裁切的全球图（spec.bbox is None）必须传 None，不能用数据经度
+    # [0, 360] 去过滤 Natural Earth 的 [-180, 180] 线段而丢掉西半球。
+    bbox_eff = list(spec.bbox) if spec.bbox is not None else None
 
     add_land_ocean_polys(ax, spec.overlays, src_crs=None, bbox=bbox_eff,
                          zorder=1, warnings=warnings)
@@ -456,14 +441,10 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection,
             _add_warning(warnings, "极区投影范围设置失败：%s: %s"
                          % (type(exc).__name__, exc))
 
-    # 用 pyshp 折线/多边形集合绘制陆地/海洋与底图，避免在渲染线程创建 pyproj CRS
-    bbox_eff = spec.bbox
-    if bbox_eff is None and fd.x_role is AxisRole.LON and fd.y_role is AxisRole.LAT:
-        try:
-            bbox_eff = [float(np.nanmin(fd.x)), float(np.nanmax(fd.x)),
-                        float(np.nanmin(fd.y)), float(np.nanmax(fd.y))]
-        except Exception:                               # noqa: BLE001
-            bbox_eff = None
+    # 用 pyshp 折线/多边形集合绘制陆地/海洋与底图，避免在渲染线程创建 pyproj CRS。
+    # 未裁切的全球图（spec.bbox is None）必须传 None：0..360 经度场若按
+    # [0, 360] 过滤 Natural Earth [-180, 180] 线段会裁掉整个西半球底图。
+    bbox_eff = list(spec.bbox) if spec.bbox is not None else None
     try:
         add_land_ocean_polys(ax, spec.overlays, src_crs=src_crs,
                              bbox=bbox_eff, zorder=1, warnings=warnings)

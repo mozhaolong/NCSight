@@ -10,10 +10,13 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import QFileDialog, QVBoxLayout
 
-from ...core.overlay import RESOLUTIONS, cartopy_available
+from ...core.overlay import RESOLUTIONS as _OVERLAY_RESOLUTIONS, cartopy_available
 from ...core.plot.base import PROJECTIONS
 from .base import (PanelBase, Section, button, check, combo, label, line,
                    spin, two_col)
+
+#: GUI 下拉项首位加入自适应精度，避免默认 "auto" 被静默覆盖回 "110m"
+RESOLUTIONS = [("auto", "自动（按区域缩放）")] + list(_OVERLAY_RESOLUTIONS)
 
 
 class MapPanel(PanelBase):
@@ -57,7 +60,7 @@ class MapPanel(PanelBase):
 
         # ---------- 底图叠加 ----------
         s3 = Section("底图叠加", expanded=True)
-        self.res_combo = combo(RESOLUTIONS, "110m")
+        self.res_combo = combo(RESOLUTIONS, "auto")
         self.hook(self.res_combo, "currentIndexChanged")
         s3.add_row("精度", self.res_combo)
 
@@ -143,7 +146,7 @@ class MapPanel(PanelBase):
         spec.grid_labels = self.grid_labels.isChecked()
 
         ov = spec.overlays
-        ov.resolution = self.res_combo.currentData() or "110m"
+        ov.resolution = self.res_combo.currentData() or "auto"
         ov.coastline = self.cb_coast.isChecked()
         ov.borders = self.cb_borders.isChecked()
         ov.lakes = self.cb_lakes.isChecked()

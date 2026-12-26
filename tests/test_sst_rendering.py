@@ -389,3 +389,170 @@ class TestResolutionAndWarnings:
                        y=np.arange(2.0), long_name="Sea Surface Temperature",
                        units="degree_C")
         assert format_caption(fd) == "Sea Surface Temperature (°C)"
+
+
+class TestReviewRound2HighFixes:
+    """L3 审查退回的 3 条 High 定点回归。"""
+
+    def test_距平对称hint不被误收敛且center_zero进入TwoSlopeNorm(self):
+        from matplotlib.colors import TwoSlopeNorm
+        from ncsight.core.plot.base import make_cmap_norm
+
+        rng = np.random.default_rng(3)
+        vals = rng.normal(0.0, 1.5, size=(40, 50))
+        attrs = {"display_min": -5.0, "display_max": 5.0,
+                 "long_name": "SST Anomaly"}
+        fd = FieldData("sst_anomaly", vals, x=np.arange(50.0),
+                       y=np.arange(40.0), long_name="SST Anomaly",
+                       units="degree_C", attrs=attrs)
+
+        # 1) 对称 (-5, 5) hint 即便数值样本偏窄也绝不被自动收敛
+        w = []
+        spec_anom = PlotSpec(variable="sst_anomaly", cmap="balance",
+                             center_zero=True)
+        lo, hi = compute_range(fd, spec_anom, warnings=w)
+        assert (lo, hi) == (-5.0, 5.0)
+        assert not any("收敛" in x for x in w)
+        _cmap, norm, _rng = make_cmap_norm(fd, spec_anom)
+        assert isinstance(norm, TwoSlopeNorm)
+        assert norm.vcenter == 0.0
+
+        # 2) 即使变量名普通、仍因对称 hint 守卫不触发
+        fd_plain = FieldData("sst", vals, x=np.arange(50.0),
+                             y=np.arange(40.0), attrs=attrs)
+        lo2, hi2 = compute_range(
+            fd_plain, PlotSpec(variable="sst", cmap="thermal"))
+        assert (lo2, hi2) == (-5.0, 5.0)
+
+        # 3) center_zero=True 且最终范围不跨 0 时，自动对称跨越 0
+        fd_pos = FieldData("sst", np.abs(vals) + 1.0, x=np.arange(50.0),
+                           y=np.arange(40.0),
+                           attrs={"display_min": 0.5, "display_max": 10.0})
+        spec_pos = PlotSpec(variable="sst", center_zero=True, cmap="balance")
+        lo3, hi3 = compute_range(fd_pos, spec_pos)
+        assert lo3 < 0.0 < hi3
+        assert abs(lo3 + hi3) < 1e-9
+        _cmap2, norm2, _rng2 = make_cmap_norm(fd_pos, spec_pos)
+        assert isinstance(norm2, TwoSlopeNorm)
+
+    def test_PlateCarree非零中心经度走cartopy且海陆变换一致(self, mini_source,
+                                                       monkeypatch):
+        from matplotlib.collections import PolyCollection
+        from ncsight.core.plot import map_plot as mp
+
+        spec = PlotSpec(variable="sst", kind="map", lon0=180,
+                        preset="single")
+        res = _render_draw(spec, mini_source)
+        try:
+            assert hasattr(res.ax, "projection"), "lon0=180 应有 cartopy 投影轴"
+            assert float(res.ax.projection.proj4_params.get("lon_0")) == \
+                pytest.approx(180.0)
+            polys = [c for c in res.ax.collections
+                     if isinstance(c, PolyCollection)]
+            assert polys, "陆地底图应存在"
+            data_tr = res.mappable.get_transform()
+            for pc in polys:
+                # 数据与陆地填色使用同一源 CRS 变换到同一投影，天然严格对齐
+                pt = (100.0, 20.0)
+                assert np.allclose(data_tr.transform_point(pt),
+                                   pc.get_transform().transform_point(pt),
+                                   rtol=1e-9, atol=1e-6)
+        finally:
+            plt.close(res.fig)
+
+        # 没有 cartopy 时保持原始经度，不得只回绕数据导致海陆错位
+        monkeypatch.setattr(mp, "cartopy_available", lambda: False)
+        res2 = _render_draw(spec, mini_source)
+        try:
+            assert any("中心经度偏移需 cartopy 支持" in w
+                       for w in res2.warnings), res2.warnings
+            x = np.asarray(res2.mappable.get_coordinates()[..., 0])
+            assert float(np.nanmin(x)) < -170.0
+            assert float(np.nanmax(x)) > 170.0
+            assert any(isinstance(c, PolyCollection)
+                       for c in res2.ax.collections)
+        finally:
+            plt.close(res2.fig)
+
+    def test_0到360全球场投影不丢西半球底图(self, tmp_path):
+        from matplotlib.collections import LineCollection, PolyCollection
+        from ncsight.core.overlay import clip_segments, cartopy_available
+        if not cartopy_available():
+            pytest.skip("需要 cartopy")
+
+        path = str(tmp_path / "global360.nc")
+        nlat, nlon = 24, 48
+        lat = np.linspace(80.0, -80.0, nlat).astype("f4")
+        lon = np.linspace(0.0, 350.0, nlon).astype("f4")
+        with nc.Dataset(path, "w") as ds:
+            ds.createDimension("lat", nlat)
+            ds.createDimension("lon", nlon)
+            la = ds.createVariable("lat", "f4", ("lat",))
+            la.units = "degrees_north"
+            la.standard_name = "latitude"
+            la[:] = lat
+            lo = ds.createVariable("lon", "f4", ("lon",))
+            lo.units = "degrees_east"
+            lo.standard_name = "longitude"
+            lo[:] = lon
+            v = ds.createVariable("sst", "f4", ("lat", "lon"))
+            v.units = "degree_C"
+            v.standard_name = "sea_surface_temperature"
+            v[:] = np.linspace(0.0, 30.0, nlon, dtype="f4")[None, :] * \
+                np.ones((nlat, 1), dtype="f4")
+
+        from ncsight.core import NcSource
+        with NcSource(path) as src:
+            spec = PlotSpec(variable="sst", kind="map", projection="Robinson",
+                            preset="single")
+            res = _render_draw(spec, src)
+            try:
+                xs = []
+                for c in res.ax.collections:
+                    if isinstance(c, PolyCollection):
+                        for p in c.get_paths():
+                            if p.vertices.size:
+                                xs.append(float(np.min(p.vertices[:, 0])))
+                    elif isinstance(c, LineCollection):
+                        for seg in c.get_segments():
+                            if seg.size:
+                                xs.append(float(np.min(seg[:, 0])))
+                assert xs and min(xs) < -100.0, "西半球底图不应被 [0,360] 裁掉"
+            finally:
+                plt.close(res.fig)
+
+        # clip_segments 正确规范化经度：全球保留全部，跨 180° 拆段保留
+        segs = [np.array([[-120.0, 0.0], [-60.0, 10.0]]),
+                np.array([[100.0, 0.0], [130.0, 10.0]])]
+        assert len(clip_segments(segs, [0, 360, -30, 30])) == 2
+        assert len(clip_segments(segs, [120, 240, -30, 30])) == 2
+
+    def test_MapPanel绑定auto分辨率后apply仍保持auto(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        pytest.importorskip("PySide6")
+        from PySide6.QtWidgets import QApplication
+        from ncsight.gui.panels.map_panel import MapPanel
+        _app = QApplication.instance() or QApplication([])
+        panel = MapPanel()
+        try:
+            spec = PlotSpec(variable="sst", kind="map")
+            assert spec.overlays.resolution == "auto"
+            panel.bind(spec)
+            assert panel.res_combo.currentData() == "auto"
+            panel.apply(spec)
+            assert spec.overlays.resolution == "auto"
+        finally:
+            panel.close()
+
+    def test_land_mask与apply_masks解析auto分辨率生效(self, mini_source):
+        from ncsight.core import mask as mask_mod
+        fd = mini_source.read_field("sst")
+        out = mask_mod.land_mask(fd, resolution="auto")
+        assert out is not fd, "auto 分辨率应成功读取陆地底图而非静默返回原数据"
+        assert out.valid_count < fd.valid_count
+
+        spec = PlotSpec(variable="sst", kind="map", mask_land=True)
+        assert spec.overlays.resolution == "auto"
+        out2 = mask_mod.apply_masks(fd, spec)
+        assert out2.valid_count < fd.valid_count

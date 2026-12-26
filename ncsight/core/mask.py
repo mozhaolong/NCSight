@@ -94,12 +94,36 @@ def _paths_from_geometries(geoms) -> List:
     return paths
 
 
+def _resolve_mask_resolution(fd: FieldData, resolution: str,
+                             bbox: Optional[Sequence[float]] = None) -> str:
+    """把 "auto" 分辨率按视野范围解析为真实 Natural Earth 精度。"""
+    req = str(resolution or "auto").strip().lower()
+    if req != "auto":
+        return req or "110m"
+    from .overlay import resolve_resolution
+    if bbox is not None and len(bbox) == 4:
+        use_bbox = bbox
+    else:
+        use_bbox = None
+        try:
+            xa = np.asarray(fd.x, dtype="float64")
+            ya = np.asarray(fd.y, dtype="float64")
+            if xa.size and ya.size and np.any(np.isfinite(xa)) \
+                    and np.any(np.isfinite(ya)):
+                use_bbox = [float(np.nanmin(xa)), float(np.nanmax(xa)),
+                            float(np.nanmin(ya)), float(np.nanmax(ya))]
+        except Exception:                               # noqa: BLE001
+            use_bbox = None
+    return resolve_resolution("auto", use_bbox)
+
+
 def land_mask(fd: FieldData, resolution: str = "110m",
               invert: bool = False) -> FieldData:
     """
     陆海掩膜。invert=False 时返回**只保留海洋**（日常最常用，把陆地抹掉）；
     invert=True 时返回只保留陆地。
     """
+    resolution = _resolve_mask_resolution(fd, resolution)
     geoms = _land_geometries(resolution)
     if not geoms:
         return fd
@@ -226,6 +250,9 @@ def apply_masks(fd: FieldData, spec) -> FieldData:
     """按 PlotSpec 上的掩膜配置一次性应用（供绘图流程调用）。"""
     out = fd
     res = getattr(spec.overlays, "resolution", "110m")
+    if str(res or "auto").strip().lower() == "auto":
+        res = _resolve_mask_resolution(out, "auto",
+                                       bbox=getattr(spec, "bbox", None))
     if getattr(spec, "mask_land", False):
         out = land_mask(out, res)
     if getattr(spec, "mask_polygon", None):

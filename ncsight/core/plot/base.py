@@ -344,6 +344,34 @@ def _is_sst_variable(var_info) -> bool:
     return ("sea_surface_temperature" in sn) or name == "sst"
 
 
+_DIVERGING_CMAP_TOKENS = (
+    "balance", "diff", "coolwarm", "rdbu", "spectral", "rdylbu", "rdylgn",
+    "brbg", "piyg", "puor", "bwr", "seismic", "vik", "roma", "broc",
+    "cork", "berlin", "lisbon", "managua", "curl", "delta",
+)
+
+
+def _is_diverging_cmap(cmap_name) -> bool:
+    """粗略判断色表是否为发散型（距平/正负差异类固定色阶不得被 hint 收敛）。"""
+    low = str(cmap_name or "").strip().lower()
+    if not low or low in ("auto", "__auto__"):
+        return False
+    return any(tok in low for tok in _DIVERGING_CMAP_TOKENS)
+
+
+def _is_anomaly_variable(var_info) -> bool:
+    """判断变量是否为距平/异常类（名称、long_name、standard_name 任一命中）。"""
+    attrs = getattr(var_info, "attrs", None) or {}
+    texts = [
+        str(getattr(var_info, "name", "") or "").lower(),
+        str(getattr(var_info, "long_name", "") or "").lower(),
+        str(attrs.get("long_name", "") or "").lower(),
+        str(attrs.get("standard_name", "") or "").lower(),
+    ]
+    return any(tok in t for t in texts
+               for tok in ("anom", "anomaly", "距平", "异常", "departure"))
+
+
 def _cmocean_has(name: str) -> bool:
     try:
         import cmocean
@@ -428,9 +456,23 @@ def compute_range(data: FieldData, spec: PlotSpec,
         if n >= 20 and p1 is not None and p99 is not None:
             p_span = p99 - p1
             hint_span = hmax - hmin
-            # 异常偏宽 hint 保护：典型如 VIIRS display_max=45 vs p99≈30.7
-            if (p_span > 0 and hint_span > 1.35 * p_span
-                    and (hmax - p99) > 0.25 * p_span):
+            upper_gap = hmax - p99
+            # 异常偏宽 hint 保护的收紧守卫：
+            # 1) center_zero / 发散色表 / 距平变量 / 关于 0 对称的 hint 不触发，
+            #    避免误伤距平与气候态固定色阶；
+            # 2) 必须同时满足绝对物理差值 > 5.0 与相对跨度条件，
+            #    这样 VIIRS SST(-2..45 vs p99≈30.7) 精准命中，小量程不误伤。
+            symmetric_hint = (hmin < 0.0 < hmax
+                              and abs(hmin + hmax) < 1e-6)
+            allow_converge = not (
+                spec.center_zero
+                or _is_diverging_cmap(spec.cmap)
+                or _is_anomaly_variable(data)
+                or symmetric_hint
+            )
+            if (allow_converge and p_span > 0 and upper_gap > 5.0
+                    and hint_span > 1.35 * p_span
+                    and upper_gap > 0.25 * p_span):
                 lo, hi = _nice_range(p1, p99)
                 _add_warning(
                     warnings,
@@ -454,6 +496,12 @@ def compute_range(data: FieldData, spec: PlotSpec,
         vmax = float(vmin) + 1.0
     if vmax <= vmin:
         vmax = float(vmin) + 1.0
+    # center_zero=True 时确保最终范围严格跨越 0，避免 TwoSlopeNorm 静默失效
+    if spec.center_zero and not (float(vmin) < 0.0 < float(vmax)):
+        limit = max(abs(float(vmin)), abs(float(vmax)))
+        if not np.isfinite(limit) or limit <= 0.0:
+            limit = 1.0
+        vmin, vmax = -limit, limit
     return float(vmin), float(vmax)
 
 

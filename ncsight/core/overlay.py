@@ -318,6 +318,35 @@ def view_tolerance(bbox, target_px: int = 1400) -> float:
     return span / float(target_px)
 
 
+def _normalize_lon_intervals(lon_a: float, lon_b: float):
+    """
+    把任意经度区间规范化到 [-180, 180]。
+
+    返回 [(lo, hi), ...] 列表；覆盖全球（宽度 >= 360°）时返回 None
+    表示不再按经度过滤。跨 180° 的区间拆成两段。
+    """
+    try:
+        a, b = float(lon_a), float(lon_b)
+    except (TypeError, ValueError):
+        return None
+    if a > b:
+        a, b = b, a
+    width = b - a
+    if width >= 359.999:
+        return None
+    if width <= 0:
+        width = 0.0
+    start = ((a + 180.0) % 360.0) - 180.0
+    end = start + width
+    if end <= 180.0 + 1e-9:
+        return [(start, min(end, 180.0))]
+    wrapped_end = end - 360.0
+    intervals = [(start, 180.0)]
+    if wrapped_end > -180.0 + 1e-9:
+        intervals.append((-180.0, wrapped_end))
+    return intervals
+
+
 def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
     """
     按视野范围过滤线段 + 按容差抽稀。
@@ -326,6 +355,9 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
     的区域时，99% 的线段在视野外；剩下的顶点也绝大多数细于一个屏幕像素。
     但 matplotlib（尤其经 cartopy 投影时）仍要逐个处理 ——
     实测切一次高精度底图要 6~20 秒，几乎全耗在这上面。
+
+    bbox 的经度会先规范化到 [-180, 180]；覆盖全球（如 [0, 360]）时
+    不做经度过滤，避免裁掉 Natural Earth 的西半球底图。
     """
     if not bbox or len(bbox) != 4:
         return segs
@@ -337,6 +369,7 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
 
     lon0, lon1 = sorted((float(bbox[0]), float(bbox[1])))
     lat0, lat1 = sorted((float(bbox[2]), float(bbox[3])))
+    lon_intervals = _normalize_lon_intervals(lon0, lon1)
     out = []
     for s in segs:
         try:
@@ -346,8 +379,10 @@ def clip_segments(segs, bbox, pad: float = 3.0, tol: float = 0.0):
             y1 = float(np.max(s[:, 1]))
         except Exception:                               # noqa: BLE001
             continue
-        if x1 < lon0 - pad or x0 > lon1 + pad:
-            continue
+        if lon_intervals is not None:
+            if not any(not (x1 < a - pad or x0 > b + pad)
+                       for a, b in lon_intervals):
+                continue
         if y1 < lat0 - pad or y0 > lat1 + pad:
             continue
         out.append(simplify_polyline(s, tol) if tol > 0 else s)
