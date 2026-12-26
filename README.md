@@ -27,7 +27,14 @@ NCSight 保留了 Panoply 最核心的那套「数据 → 切片 → 投影 → 
 - **科学指标与绘图修正**：亚日功率谱小时级精度、去季节后估算有效自由度 `neff`、归一化高斯平滑、多时间步单文件展开、UTM 参数、转置与跨 180° 裁切、投影图拾取/圈选反算、垂直剖面轴单位与反转、用户预设写入可写目录
 - **工程与 CI**：`ruff check` 零报错清零，新增 `tests/test_regressions.py`（27 项回归测试），CI 增加最小核心依赖验证
 
-> 开发分支上的 Phase 1（方案 A）新增与修复已完整登记在 [CHANGELOG.md 的 Unreleased 段落](CHANGELOG.md#unreleased)（真实 SST 默认成图脱胎换骨、场景预设全入口、发布门禁加固等）。
+> 开发分支上的 Phase 1（方案 A）与 Phase 2（目标 `v0.7.5`）新增、修复与性能优化已完整登记在 [CHANGELOG.md 的 Unreleased 段落](CHANGELOG.md#unreleased)。
+>
+> **Phase 2（目标 `v0.7.5`）重点能力：**
+> - **多文件空间合成去云**：8 日 / 月平均 / 全量，GUI `分析 → 多日合成去云…` + CLI `ncsight composite`，后台执行可在任务条随时取消；
+> - **时序工业化**：质量标记过滤、最低有效覆盖率阈值、多进程并行、断点续跑缓存；支持导出时序 CSV（时间 / 数值 / 有效覆盖率）与完整 14 项指标报告（CSV / JSON / Markdown），GUI `文件 → 导出数据…` 与 CLI `--out-csv` / `--out-report` 均可；
+> - **双图卷帘对比**：`视图 → 双图卷帘对比`（或工具栏「双图卷帘对比」），提供 `swipe` 卷帘、`side_by_side` 防黏连并排、`diff` 差值图 `B−A` 三种模式，支持左右互换、同步色标与高分辨率 PNG 导出，也可把单日 SST 与刚算出的 8 日合成图一键放入对比；
+> - **可取消任务中心**：主画布下方嵌入非模态任务条，渲染与空间合成实时进度、一键取消，错误经脱敏翻译为中文原因与可执行建议；
+> - **渲染提速与多图防黏连**：规则经纬网格 `imshow` 快车道 + 线程安全 LRU 场缓存（调色标/标题/范围/等值线秒出），多面板时序诊断图横纵坐标零文字黏连。
 
 ---
 
@@ -106,6 +113,15 @@ ncsight gui  path/to/your_data.nc
 ncsight info  data.nc                                            # 看数据结构
 ncsight plot  data.nc -v sst --projection Robinson -o sst.png    # 出图
 ncsight batch ./ncdata -o ./figures --format pdf                 # 批量出图
+
+# Phase 2：多文件 8 日/月空间合成去云地图（后台可取消的是 GUI；CLI 直接输出）
+ncsight composite "./ncdata/*.nc" -v sst --period 8d --stat mean -o composite_8d.png
+
+# 时序工业化：质量过滤 / 缺失率阈值 / 多进程 / 断点续跑缓存 / CSV 与完整指标报告
+ncsight timeseries "./data/*.nc" -o trend.png --indicators all ^
+    --quality-var qual_sst --quality-accept 0:2 --min-valid-fraction 0.3 ^
+    --workers 2 --cache ./series_cache.jsonl ^
+    --out-csv series.csv --out-report indicators.md
 ```
 
 ---
@@ -184,21 +200,28 @@ ncsight/
 │   │   ├── mask.py             掩膜（M3）
 │   │   ├── analyze.py          距平/合成/梯度（M3）
 │   │   ├── export.py           图像与数据导出（M3）
-│   │   ├── animate.py          沿维动画（M3）
-│   │   ├── batch.py            批量出图（M3）
+│   │   ├── cache.py            线程安全 LRU 场缓存（避免重复读盘/降采样）
+│   │   ├── composite.py        多文件空间合成去云（8日/月/全量，流式内存）
+│   │   ├── series.py           多文件时序工业化（质量过滤/并行/续跑缓存）
+│   │   ├── export.py           图像与数据导出（含时序 CSV 与 14 项指标报告）
+│   │   ├── animate.py          沿维动画（M3，MP4/GIF 与安全取消）
+│   │   ├── batch.py            批量出图（M3，多进程与断点续跑）
 │   │   └── plot/               绘图内核
-│   │       ├── base.py           ★ PlotSpec + 渲染调度
-│   │       ├── map_plot.py       经纬度地图
+│   │       ├── base.py           ★ PlotSpec + 渲染调度 + 防重叠布局检查
+│   │       ├── map_plot.py       经纬度地图（规则网格 imshow 快车道）
+│   │       ├── series_plot.py    时序诊断图（独立 GridSpec 防文字黏连）
 │   │       ├── line_plot.py      折线/时间序列/纬向平均
 │   │       ├── hovmoller.py      时间-经度/纬度
 │   │       ├── section.py        垂直剖面
 │   │       └── vector.py         矢量场
 │   └── gui/                  PySide6 界面（可完全不装）
 │       ├── app.py / theme.py / icons.py
-│       ├── main_window.py    三栏主窗 + 防抖渲染
-│       ├── plot_view.py      画布 + 取值/缩放/平移/圈选
-│       ├── dialogs.py        导出/动画/批量/关于
-│       └── panels/           数据 · 色标 · 地图 · 筛选分析 · 版式
+│       ├── main_window.py    三栏主窗 + 防抖渲染 + 合成/对比/任务中心总集成
+│       ├── plot_view.py      画布 + 取值/缩放/平移/圈选/滚轮缩放/加载提示
+│       ├── compare_view.py   双图卷帘/并排/差值对比工作台
+│       ├── task_center.py    可取消任务条、脱敏错误与虚拟化列表模型
+│       ├── dialogs.py        导出/动画/批量/合成/进度/关于
+│       └── panels/           数据 · 色标 · 地图 · 筛选分析 · 版式 · 时序
 ├── docs/                     文档（使用说明 / 时序分析指南 / 截图）
 ├── scripts/release.py        版本发布辅助
 ├── tests/                    自包含测试（现场生成迷你 nc，不依赖真实数据）
@@ -243,8 +266,30 @@ Sen's 斜率、季节循环、去季节、功率谱（FFT）、自相关、距�
 ```bash
 ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
     --indicators trend,mk,sen,seasonal,spectrum \
-    --bbox 110 140 5 35 --stat mean
+    --bbox 110 140 5 35 --stat mean \
+    --out-csv series.csv --out-report indicators.md
 ```
+
+### Phase 2 时序工业化与完整导出
+
+- **质量与覆盖率过滤**：GUI「时序分析」面板与 CLI 均支持 `--quality-var`（如 `qual_sst`）、`--quality-accept`（如 `0:1` / `0:2`）、`--min-valid-fraction`（如 `0.3` 表示有效像元不足 30% 的时次按缺测处理）。
+- **多进程与断点续跑缓存**：`--workers N` 使用 `ProcessPoolExecutor` 并行读取与统计（Windows `spawn` 安全）；GUI 勾选「启用断点续跑缓存」或 CLI `--cache <路径>` 后按 `文件 + mtime + size + 参数哈希` 持久化 JSONL 缓存，中断后可续跑。
+- **2,580+ 文件列表虚拟化**：数据集列表与「时序分析」文件列表改用 `QListView + DatasetListModel`，只按需返回可见行文本，几千个文件毫秒级加载。
+- **时序 CSV 与 14 项完整指标报告导出**：GUI `文件 → 导出数据…` 选择「当前时序原始数据 → CSV（时间 / 数值 / 有效覆盖率）」或「科学指标报告（完整 14 项）→ CSV / JSON / Markdown」；CLI 对应 `--out-csv` 与 `--out-report`（扩展名或参数决定格式）。报告包含元信息、有效覆盖率来源与全部指标行，不再截断。
+
+### 多文件空间合成去云（8 日 / 月平均）
+
+- **GUI 入口**：菜单 `分析 → 多日合成去云…` 或工具栏「多日合成去云…」。在 `CompositeDialog` 中选择时间窗口（8 日 / 月平均 / 全部）、统计方法（mean / median / min / max / std / count）、主变量、可选质量标记与接受等级、最少有效天数与区域范围。
+- **后台执行与取消**：合成在 `BackgroundTaskRunner` 后台线程中流式读取每个文件并累加，不阻塞界面；主画布下方任务条实时显示进度，随时可点「取消」。
+- **结果展示与追溯**：完成后自动把 `CompositeResult.field` 绘制到主画布，并在顶部提示条给出摘要（如 `8日合成完成：有效覆盖率 47.2%（8/8 文件）`）。`文件 → 保存图像…` 会按全分辨率重新渲染合成场；`文件 → 导出数据…` 中选择「当前空间合成场 → CSV / NPZ」导出的就是当前合成场（不会回退成单个原始文件）。
+- **CLI**：`ncsight composite "./ncdata/*.nc" -v sst --period 8d --stat mean -o composite_8d.png`，并支持 `--out-npz` 与 `--out-count` 输出有效观测次数图。
+
+### 双图卷帘对比与画布交互
+
+- **入口**：菜单 `视图 → 双图卷帘对比`、工具栏「双图卷帘对比」，或在主画布右键菜单选择「设为对比图 A（基准）」「设为对比图 B（对比）」。当前场与合成场也可通过主窗口的 `compare_composite_with_current()` 一键放入卷帘对比。
+- **三种模式**：`swipe` 左右卷帘（纯像素裁剪拖动分割线，带 A/B 徽章）、`side_by_side` 防文字黏连并排 + 公共色标、`diff` 差值图 `B − A`（自动居中零点的发散色表；网格形状不一致时给出可读中文提示）。支持左右互换、同步/独立色标范围、滑块与百分比联动以及高分辨率 PNG 导出。
+- **画布增强**：滚轮以鼠标光标为中心缩放并钳制合法经纬度范围；右键菜单支持复制数值/复制图像/重置视图/设为对比图 A、B；渲染期间右上角显示轻量加载提示。
+- **任务中心与错误脱敏**：渲染与空间合成共用主画布下方的非模态任务条，支持进度、取消与中文脱敏错误建议（完整原始 traceback 只写入 `~/.ncsight/crash.log`）。
 
 ---
 
@@ -277,16 +322,23 @@ ncsight-cli.exe timeseries "E:\data\*.nc" -o trend.png \
 
 - 图幅预设按期刊要求：单栏 8.3 cm / 双栏 17.1 cm
 
-### 分析（M3）
-- **GUI / CLI 开箱可用**：掩膜（抹掉陆地、质量标记过滤、数值区间过滤、Shapefile 圈定研究区）、距平（GUI 分析菜单 / 快捷图型）、U/V 矢量合成（GUI 分析菜单 / 矢量图型）、区域平均时间序列
+### 分析（M3 + Phase 2）
+- **GUI / CLI 开箱可用**：掩膜（抹掉陆地、质量标记过滤、数值区间过滤、Shapefile 圈定研究区）、距平（GUI 分析菜单 / 快捷图型）、U/V 矢量合成（GUI 分析菜单 / 矢量图型）、区域平均时间序列、**多文件空间合成去云（GUI 分析菜单 `多日合成去云…` / CLI `ncsight composite`，8 日 / 月平均 / 全量）**、**完整 14 项时序科学指标与工业化过滤/并行/续跑缓存**
+- **双图对比**：`CompareView` 双图卷帘（swipe）/ 防黏连并排（side_by_side）/ 差值 B−A（diff）三模式工作台
 - **Python Core API 可用（尚未在 GUI / CLI 开放独立菜单或子命令）**：沿任意维度合成（`Analyzer.composite`，mean/min/max/std/median）、高斯平滑（`smooth`）、梯度强度/锋面检测（`gradient_magnitude`）
 
 ### 导出
-- 图像：PNG / JPEG / TIFF / **PDF / SVG / EPS**（矢量，投稿用）
-- 数据：CSV / NPZ / 带表头文本 / 数据集结构说明
-- 动画：MP4（需 ffmpeg）/ GIF（纯 Python）
+- 图像：PNG / JPEG / TIFF / **PDF / SVG / EPS**（矢量，投稿用）；对比工作台支持高分辨率 PNG 导出
+- 数据：CSV / NPZ / 带表头文本 / 数据集结构说明；**时序原始数据 CSV（time / value / valid_fraction）、完整 14 项指标报告 CSV / JSON / Markdown、空间合成场 CSV / NPZ**
+- 动画：MP4（需 ffmpeg）/ GIF（纯 Python）；取消时明确提示「任务已取消」，MP4 编码失败降级 GIF 时展示真实 `.gif` 路径
+- 批量：`workers` 多进程并行与 `skip_existing` 断点续跑（GUI 批量对话框 / CLI `--workers` / `--skip-existing`）
 - 一键复制到剪贴板
 - 绘图配置 `.plot.yaml`（可进版本管理）
+
+### 性能（Phase 2）
+- **规则经纬网格 `imshow` 快车道**：PlateCarree 规则 1D 单调网格直接 `imshow(..., extent, aspect="equal")`，不再建数千万四边形；非均匀或 2D 曲线网格自动回退 `pcolormesh`。
+- **线程安全 LRU 场缓存**：`ncsight/core/cache.py` 按键 `(绝对路径, mtime_ns, size, 变量, 切片, bbox, 格点上限, 掩膜)` 缓存场数据与降采样结果，调色标/标题/范围/等值线秒出。
+- **流式低内存合成与列表虚拟化**：空间合成逐文件累加不堆叠全球场；`median` 超阈值自动统一步长降采样并告警；2,580+ 文件列表毫秒级加载；`export_grid_csv` 分块流式写出并保留 8 位有效数字。
 
 ---
 
@@ -323,7 +375,7 @@ python -m pytest -q
 - OBPG 风格的**交错存储** `palette` 变量
 - 纬度递减（与真实 L3 产品一致）
 - 完整的 CF 属性
-- 以及 `tests/test_regressions.py` 中的 30 项 P0/P1、GUI 对话框与 Phase 1 端到端集成回归测试（当前全量 367 项测试）
+- 以及 `tests/test_regressions.py`、`tests/test_phase2_integration.py` 等 P0/P1、GUI 对话框、Phase 1 与 Phase 2 端到端集成回归测试（当前全量 466 项测试：465 passed / 1 skipped）
 
 所以这几个最容易出错的点都被回归测试钉住了。
 

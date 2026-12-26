@@ -25,13 +25,15 @@ from __future__ import annotations
 import os
 from typing import Dict, List, Optional
 
+import numpy as np
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog,
                                QHBoxLayout, QInputDialog, QLabel, QMainWindow,
                                QMenu, QMessageBox, QProgressBar, QPushButton,
-                               QSplitter, QStatusBar, QToolBar, QVBoxLayout,
-                               QWidget)
+                               QSplitter, QStackedWidget, QStatusBar, QToolBar,
+                               QVBoxLayout, QWidget)
 
 from ..config import Session, load_prefs, save_prefs
 from ..core.plot.base import PlotSpec
@@ -39,8 +41,11 @@ from ..core.reader import NcSource, NcSourceError
 from ..version import APP_NAME, APP_NAME_CN, version_info, version_string
 from . import dialogs, icons
 from .panels import CONTROL_PANEL_CLASSES, SourcePanel, scrollable
+from .compare_view import CompareView
 from .plot_view import MODES, PlotView
 from .render_worker import RenderService
+from .task_center import (BackgroundTaskRunner, TaskCenterBar,
+                          friendly_error_message)
 from .theme import UI, install_check_style
 
 
@@ -57,6 +62,15 @@ class MainWindow(QMainWindow):
         self._last_error = ""
         self._last_data = None                 # 最近一次成功渲染的 FieldData（供贴合数据用）
         self._last_cmap_name = ""
+        self._last_single_data = None          # 最近一次单文件地图场（供合成图卷帘对比）
+        self._last_series = None               # 最近一次时序结果 TimeSeries
+        self._last_indicators = []             # 最近一次时序指标完整结果
+        self._last_composite = None            # 最近一次空间合成结果 CompositeResult
+        self._composite_active = False         # 当前主画布显示的是否为合成场
+        self._composite_params = {}            # 最近一次空间合成参数
+        self._last_composite_summary = ""
+        self._compare_slots = {"A": None, "B": None}
+        self._task_mode = ""
         self._panels: List = []
         self._datasets: List[str] = []          # 已加载的全部数据集（时序也用它）
         self._series_paths: List[str] = []      # 时序分析用的文件集合
@@ -78,6 +92,10 @@ class MainWindow(QMainWindow):
         self.renderer.done.connect(self._on_render_done)
         self.renderer.busyChanged.connect(self._on_render_busy)
         self.renderer.progress.connect(self._on_render_progress)
+        self.renderer.cancelled.connect(self._on_render_cancelled)
+        self.composite_runner = BackgroundTaskRunner(self)
+        self._composite_runner = self.composite_runner
+        self._task_runner = self.composite_runner
 
         self._build_ui()
         self._build_menus()
@@ -116,6 +134,8 @@ class MainWindow(QMainWindow):
         self.plot_view.coordsChanged.connect(self._on_coords)
         self.plot_view.regionSelected.connect(self._on_region)
         self.plot_view.modeChanged.connect(lambda _m: self._sync_mode_buttons())
+        self.plot_view.copyImageRequested.connect(self.copy_image)
+        self.plot_view.pinCompareRequested.connect(self.pin_compare_slot)
         self.center_host = self._build_center_host()
 
         # 右：控制面板
@@ -147,6 +167,7 @@ class MainWindow(QMainWindow):
                 panel.runSeries.connect(self._on_run_series)
                 panel.addFilesRequested.connect(self.open_file)
                 panel.addDirRequested.connect(self.open_folder)
+                panel.clearRequested.connect(self._on_series_clear_requested)
                 self._series_panel = panel
             # 色标面板需要读取最近渲染的真实数据来计算 1%~99% 分位数
             if hasattr(panel, "set_data_provider"):
@@ -218,7 +239,25 @@ class MainWindow(QMainWindow):
             "QLabel{background:#fffbeb;color:#92400e;border-bottom:1px solid #fde68a;"
             "padding:5px 10px;font-size:12px;}")
         lay.addWidget(self.warnings_label)
-        lay.addWidget(self.plot_view, 1)
+
+        # 中央区升级为堆叠页：页 0 主画布，页 1 双图卷帘对比工作台
+        self.compare_view = CompareView()
+        self.compare_view.exitRequested.connect(self.exit_compare_view)
+        self.compare_view.exportRequested.connect(self._on_compare_exported)
+        self.center_stack = QStackedWidget()
+        self.center_stack.addWidget(self.plot_view)
+        self.center_stack.addWidget(self.compare_view)
+        self.center_stack.setCurrentWidget(self.plot_view)
+        self.view_stack = self.center_stack
+        lay.addWidget(self.center_stack, 1)
+
+        # 主画布下方嵌入非模态可取消任务中心
+        self.task_bar = TaskCenterBar(self, runner=self.composite_runner)
+        self.task_bar.cancelRequested.connect(self._on_task_cancel_requested)
+        lay.addWidget(self.task_bar)
+        self.composite_runner.finished.connect(self._on_composite_done)
+        self.composite_runner.cancelled.connect(self._on_composite_cancelled)
+        self.composite_runner.failed.connect(self._on_composite_failed)
         return host
 
     def _refresh_presets(self) -> None:
@@ -420,6 +459,7 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu("视图(&V)")
         self.act_reset_view = self._act(m, "重置视图", self.reset_view, "Ctrl+0")
+        self.act_compare = self._act(m, "双图卷帘对比", self.open_compare_view)
         m.addSeparator()
         self.act_show_left = self._act(m, "显示变量面板", self._toggle_left,
                                        "Ctrl+Alt+L", checkable=True, checked=True)
@@ -454,6 +494,9 @@ class MainWindow(QMainWindow):
             m, "区域平均时间序列", self.analyze_region_series)
         self.act_analyze_vector = self._act(
             m, "矢量合成（U/V → 大小）", self.analyze_vector_magnitude)
+        m.addSeparator()
+        self.act_composite = self._act(
+            m, "多日合成去云…", self.open_composite_dialog)
         self.menu_analysis = m
 
         m = mb.addMenu("帮助(&H)")
@@ -509,6 +552,12 @@ class MainWindow(QMainWindow):
         self.tb_export_animation = add(
             "animation", "导出动画", self.export_animation, "动画")
         add("batch", "批量出图", self.batch_plot, "批量")
+        self.tb_composite = add(
+            "mask", "多文件空间合成去云（8日/月平均，可在任务条取消）",
+            self.open_composite_dialog, "多日合成去云…")
+        self.tb_compare = add(
+            "panel", "双图卷帘对比（swipe / 并排 / 差值）",
+            self.open_compare_view, "双图卷帘对比")
         tb.addSeparator()
         self.tb_save_spec = add(
             "save", "保存绘图配置（可复现）", self.save_spec, "存配置")
@@ -583,6 +632,9 @@ class MainWindow(QMainWindow):
     def _on_render_progress(self, done: int, total: int, msg: str = "") -> None:
         """刷新进度条。没有进度信息的渲染（地图等）走不确定模式。"""
         try:
+            bar = getattr(self, "task_bar", None)
+            if bar is not None and bar.is_active() and self._task_mode == "render":
+                bar.set_progress(done, total, msg)
             if total <= 0:
                 self.progress_bar.setRange(0, 0)        # 不确定：滚动条动画
                 self.progress_bar.setTextVisible(False)
@@ -731,6 +783,41 @@ class MainWindow(QMainWindow):
             self.setWindowTitle("%s · %s" % (APP_NAME, APP_NAME_CN))
             self._update_action_states()
 
+    def _on_series_clear_requested(self) -> None:
+        """时序面板点击「清空」：同步清理主窗口数据集与时序结果状态。"""
+        self._render_timer.stop()
+        self._series_paths = []
+        self._datasets = []
+        self._last_series = None
+        self._last_indicators = []
+        self._last_data = None
+        self._last_single_data = None
+        self._last_cmap_name = ""
+        self._composite_active = False
+        if self._source is not None:
+            try:
+                self._source.close()
+            except Exception:                               # noqa: BLE001
+                pass
+            self._source = None
+        try:
+            self.source_panel.set_source(None)
+            self.source_panel.set_datasets([], "")
+        except Exception:                                   # noqa: BLE001
+            pass
+        if self._series_panel is not None:
+            try:
+                self._series_panel.set_paths([])
+            except Exception:                               # noqa: BLE001
+                pass
+        try:
+            self.plot_view.clear()
+        except Exception:                                   # noqa: BLE001
+            pass
+        self._show_warnings(None)
+        self.hint_label.setText("已清空数据集与时序清单")
+        self._update_action_states()
+
     # ------------------------------------------------------------------
     def open_dataset(self, path: str) -> None:
         try:
@@ -754,6 +841,9 @@ class MainWindow(QMainWindow):
         self._refresh_recent_menu()
 
         self.source_panel.set_source(src)
+        self._last_composite = None
+        self._composite_active = False
+        self._last_composite_summary = ""
         for p in self._panels:
             p.set_source(src)
         self._refresh_datasets()
@@ -890,8 +980,10 @@ class MainWindow(QMainWindow):
     def _update_action_states(self) -> None:
         """无数据集/无图时禁用导出、保存、分析等动作，避免静默无反馈。"""
         has_data = self._source is not None
+        has_any = (has_data or self._last_composite is not None
+                   or self._last_series is not None)
         has_plot = bool(getattr(self.plot_view, "has_plot", False))
-        need_plot = (has_data and has_plot)
+        need_plot = ((has_data or self._composite_active) and has_plot)
         for name in ("act_export_image", "tb_export_image",
                      "act_copy_image", "act_reset_view", "tb_reset_view"):
             act = getattr(self, name, None)
@@ -903,7 +995,7 @@ class MainWindow(QMainWindow):
                      "act_save_session"):
             act = getattr(self, name, None)
             if act is not None:
-                act.setEnabled(has_data)
+                act.setEnabled(has_any if "export_data" in name else has_data)
         for name in ("act_analyze_anomaly", "act_analyze_region",
                      "act_analyze_vector"):
             act = getattr(self, name, None)
@@ -1004,6 +1096,9 @@ class MainWindow(QMainWindow):
             target = self._source.path
         else:
             return
+        # 提交普通渲染请求即退出「合成场展示」态
+        self._composite_active = False
+        self._task_mode = "render"
         self.renderer.submit(self._render_seq, target, spec)
 
     # ------------------------------------------------------------------
@@ -1062,8 +1157,15 @@ class MainWindow(QMainWindow):
         if busy:
             self.hint_label.setText("正在渲染…")
             self._show_progress(True)
+            self.plot_view.set_loading(True, "正在渲染…")
+            try:
+                self._task_mode = "render"
+                self.task_bar.start_task("渲染图表", total=0)
+            except Exception:                               # noqa: BLE001
+                pass
         else:
             self._show_progress(False)
+            self.plot_view.set_loading(False)
         try:
             if busy and not self._cursor_busy:
                 QApplication.setOverrideCursor(Qt.BusyCursor)
@@ -1074,6 +1176,23 @@ class MainWindow(QMainWindow):
         except Exception:                               # noqa: BLE001
             self._cursor_busy = False
 
+    def _on_render_cancelled(self, req_id: int = -1) -> None:
+        """渲染协作取消：显示「已取消」，绝不弹窗报错。"""
+        try:
+            self._export_pending = None
+            self.plot_view.set_loading(False)
+            self.hint_label.setText("已取消当前渲染")
+            if self.task_bar.is_active() or self._task_mode == "render":
+                self.task_bar.show_cancelled("渲染已取消")
+        except Exception:                                   # noqa: BLE001
+            pass
+        finally:
+            self._task_mode = ""
+            try:
+                self._update_action_states()
+            except Exception:                               # noqa: BLE001
+                pass
+
     def _on_render_done(self, req_id: int, result, error: str) -> None:
         # 过期结果（期间用户又改了参数）直接丢弃，避免画面来回跳
         if req_id != self._render_seq:
@@ -1081,15 +1200,27 @@ class MainWindow(QMainWindow):
 
         if error:
             self._last_error = error
-            first = error.splitlines()[0] if error else "未知错误"
-            self.hint_label.setText("渲染失败：%s" % first)
-            print(error)
+            reason, suggestion = friendly_error_message(error)
+            self.hint_label.setText("渲染失败：%s" % reason)
+            try:
+                self.task_bar.show_error(reason, suggestion)
+            except Exception:                               # noqa: BLE001
+                pass
+            self._task_mode = ""
             if self._export_pending is not None:
                 self._export_pending = None
-                self._error("导出失败", "全分辨率渲染失败：\n%s" % first)
+                self._error("导出失败",
+                            "全分辨率渲染失败：%s\n建议：%s" % (reason, suggestion))
             return
 
         self._last_error = ""
+        # 时序结果留档：供「导出数据」导出时序 CSV 与完整指标报告
+        series = getattr(result, "series", None)
+        if series is not None:
+            self._last_series = series
+            self._last_indicators = list(
+                getattr(result, "indicators", None) or [])
+
         # 渲染诊断警告（如掩膜/底图降级）必须可见，绝不静默丢失
         warnings = getattr(result, "warnings", None)
         self._show_warnings(warnings)
@@ -1100,11 +1231,42 @@ class MainWindow(QMainWindow):
             if isinstance(job, tuple) and len(job) >= 1:
                 job = job[0]
             self._save_export(result, job)
+            try:
+                if self.task_bar.is_active() or self._task_mode == "render":
+                    self.task_bar.finish(None, "导出完成")
+            except Exception:                               # noqa: BLE001
+                pass
+            self._task_mode = ""
+            self.plot_view.set_loading(False)
             return
 
+        d = self._display_result(result)
+        if d is not None and series is None:
+            self._last_single_data = d
+        if series is not None and d is None:
+            self._composite_active = False
+            label = (getattr(series, "label", "")
+                     or getattr(series, "variable", "") or "时序")
+            try:
+                n = int(len(series.values))
+            except Exception:                               # noqa: BLE001
+                n = 0
+            self.hint_label.setText(
+                "已生成时序诊断图：%s（%d 个样本）" % (label, n))
+        try:
+            if self.task_bar.is_active() or self._task_mode == "render":
+                self.task_bar.finish(None, "渲染完成")
+        except Exception:                                   # noqa: BLE001
+            pass
+        self._task_mode = ""
+        self.plot_view.set_loading(False)
+        self._update_action_states()
+
+    def _display_result(self, result):
+        """把渲染结果挂到主画布并同步色标范围与提示。"""
         self.plot_view.adopt(result)
-        self._last_data = getattr(result, "data", None)
-        d = result.data
+        d = getattr(result, "data", None)
+        self._last_data = d
         if d is not None:
             try:
                 from ..core.plot.base import compute_range
@@ -1118,14 +1280,14 @@ class MainWindow(QMainWindow):
                         if hasattr(p, "set_effective_cmap"):
                             p.set_effective_cmap(cmap_name, lo, hi)
                         break
-            except Exception:                           # noqa: BLE001
+            except Exception:                               # noqa: BLE001
                 pass
             s = d.stats()
             self.hint_label.setText(
                 "%s · %s  |  n=%s  min=%.4g  max=%.4g  mean=%.4g"
                 % (result.spec.kind, d.name, s.get("n", 0), s.get("min", 0),
                    s.get("max", 0), s.get("mean", 0)))
-        self._update_action_states()
+        return d
 
     def _show_warnings(self, warnings) -> None:
         """在画布顶部轻提示条展示渲染诊断警告，不再静默丢失。"""
@@ -1272,16 +1434,346 @@ class MainWindow(QMainWindow):
         self.request_render()
 
     # ==================================================================
+    # 后台任务中心 / 多文件空间合成 / 双图卷帘对比
+    # ==================================================================
+    def _on_task_cancel_requested(self) -> None:
+        """任务条「取消」按钮：渲染走 RenderService 协作取消，合成走后台线程取消。"""
+        try:
+            self.renderer.cancel_current()
+        except Exception:                                   # noqa: BLE001
+            pass
+        try:
+            if self.composite_runner.busy:
+                self.composite_runner.cancel()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def _composite_period_cn(self, period: str = "") -> str:
+        key = str(period or self._composite_params.get("period") or "all").lower()
+        return {"8d": "8日", "monthly": "月度", "all": "多文件"}.get(key, key)
+
+    def _composite_label(self) -> str:
+        period = self._composite_params.get("period", "all")
+        stat = self._composite_params.get("stat", "mean")
+        return "%s去云合成（%s）" % (self._composite_period_cn(period), stat)
+
+    def _single_label(self) -> str:
+        data = self._last_single_data
+        label = getattr(self._spec, "title", None) or ""
+        if not label and data is not None:
+            label = (getattr(data, "long_name", "")
+                     or getattr(data, "name", "") or "单日场")
+        return str(label or "单日场")
+
+    def open_composite_dialog(self) -> None:
+        """菜单/工具栏入口：弹出多文件空间合成去云配置对话框。"""
+        if self._source is None and not self._datasets:
+            self._info("还没有数据", "请先打开数据集或文件夹后再做空间合成。")
+            return
+        spec = self._collect_spec()
+        paths = list(self._datasets)
+        if not paths and self._source is not None:
+            paths = [self._source.path]
+        dlg = dialogs.CompositeDialog(self, self._source,
+                                      default_bbox=spec.bbox, paths=paths)
+        if dlg.exec() != dlg.Accepted:
+            return
+        self.start_composite(dlg.values())
+
+    def start_composite(self, params: dict) -> bool:
+        """用 BackgroundTaskRunner 后台执行 spatial_composite（可取消）。"""
+        v = dict(params or {})
+        paths = list(self._datasets)
+        if not paths and self._source is not None:
+            paths = [self._source.path]
+        if not paths:
+            self._info("还没有数据", "请先打开数据集或文件夹后再做空间合成。")
+            return False
+        if self.composite_runner.busy:
+            self.hint_label.setText("已有空间合成任务在运行，请稍候或先取消")
+            return False
+        period = str(v.get("period") or v.get("mode") or "all")
+        variable = str(v.get("variable") or "")
+        stat = str(v.get("stat") or "mean")
+        bbox = v.get("bbox")
+        if v.get("use_bbox") is False:
+            bbox = None
+        quality_var = v.get("quality_var")
+        quality_accept = str(v.get("quality_accept") or "0:2")
+        min_count = int(v.get("min_count", 1) or 1)
+        spec_cur = self._collect_spec()
+        select = dict(getattr(spec_cur, "select", None) or {})
+        max_cells = int(getattr(spec_cur, "max_cells", 0) or 0)
+        try:
+            from ..core.composite import group_paths_by_period
+            groups = group_paths_by_period(paths, period)
+        except Exception as exc:                            # noqa: BLE001
+            reason, suggestion = friendly_error_message(exc)
+            self._error("空间合成失败", "%s\n建议：%s" % (reason, suggestion))
+            return False
+        if not groups:
+            self._info("没有可用数据", "当前文件清单为空，无法进行空间合成。")
+            return False
+        group_label, group_paths = groups[-1]
+        if self._source is not None:
+            active = os.path.abspath(self._source.path)
+            for lab, ps in groups:
+                if active in {os.path.abspath(p) for p in ps}:
+                    group_label, group_paths = lab, ps
+                    break
+        self._composite_params = {
+            "period": period, "stat": stat, "variable": variable,
+            "quality_var": quality_var, "quality_accept": quality_accept,
+            "min_count": min_count, "bbox": bbox,
+            "group_label": group_label, "n_paths": len(group_paths),
+        }
+
+        def job(progress_cb, is_cancelled):
+            from ..core.composite import spatial_composite
+            return spatial_composite(
+                list(group_paths), variable=variable, stat=stat, bbox=bbox,
+                select=select, quality_var=quality_var,
+                quality_accept=quality_accept, max_cells=max_cells,
+                min_count=min_count, progress=progress_cb,
+                on_cancel=is_cancelled)
+
+        try:
+            self.task_bar.begin_task("多文件空间合成", len(group_paths))
+            self._task_mode = "composite"
+            ok = self.composite_runner.run(job, "多文件空间合成")
+        except Exception as exc:                            # noqa: BLE001
+            reason, suggestion = friendly_error_message(exc)
+            self.hint_label.setText("空间合成失败：%s" % reason)
+            self.task_bar.show_error(reason, suggestion)
+            self._task_mode = ""
+            return False
+        if not ok:
+            self.task_bar.dismiss()
+            self._task_mode = ""
+            return False
+        self.hint_label.setText(
+            "正在后台做空间合成（%s，%d 个文件）…" % (group_label, len(group_paths)))
+        return True
+
+    def _composite_summary(self, res) -> str:
+        arr = np.asarray(res.field.values, dtype="float64")
+        size = int(arr.size)
+        cov = 100.0 * float(np.count_nonzero(np.isfinite(arr))) / size if size else 0.0
+        text = ("%s合成完成：有效覆盖率 %.1f%%（%d/%d 文件）"
+                % (self._composite_period_cn(), cov, res.n_ok, res.n_files))
+        warns = list(getattr(res, "warnings", None) or [])
+        if warns:
+            text += "；诊断提示：" + "；".join(warns[:3])
+        return text
+
+    def _on_composite_done(self, res) -> None:
+        if res is None or getattr(res, "field", None) is None:
+            self._on_composite_failed("空间合成未返回有效结果",
+                                      "请检查输入文件是否包含目标变量后重试。")
+            return
+        self._task_mode = ""
+        self._last_composite = res
+        if not self._composite_params:
+            plabel = str(getattr(res, "period_label", "") or "")
+            period = ("8d" if "8日" in plabel
+                      else ("monthly" if "月合成" in plabel else "all"))
+            self._composite_params = {
+                "period": period,
+                "stat": getattr(res, "stat", "mean") or "mean",
+            }
+        # 保留进入合成前的单日场，供一键卷帘对比
+        prev = self._last_data
+        if prev is not None and prev is not res.field:
+            self._last_single_data = prev
+        try:
+            self._render_timer.stop()
+            self._leave_series_mode()
+            spec = self._collect_spec()
+            field = res.field
+            spec = spec.clone(kind="map", variable=(field.name or spec.variable),
+                              screen_cells=self._screen_cells(spec))
+            self._spec = spec
+            self._sync_panels_from_spec()
+            from ..core.plot.base import render
+            result = render(spec, field)
+            self._display_result(result)
+            self._show_warnings(None)
+            self._composite_active = True
+        except Exception as exc:                            # noqa: BLE001
+            self._composite_active = False
+            reason, suggestion = friendly_error_message(exc)
+            self.hint_label.setText("绘制合成场失败：%s" % reason)
+            try:
+                self.task_bar.show_error(reason, suggestion)
+            except Exception:                               # noqa: BLE001
+                pass
+            return
+        summary = self._composite_summary(res)
+        self._last_composite_summary = summary
+        self.warnings_label.setText(summary)
+        self.warnings_label.setVisible(True)
+        self.hint_label.setText(summary)
+        try:
+            self.task_bar.finish(None, "空间合成完成")
+        except Exception:                                   # noqa: BLE001
+            pass
+        self._update_action_states()
+
+    def _on_composite_cancelled(self) -> None:
+        self._task_mode = ""
+        self.hint_label.setText("任务已取消：空间合成")
+        try:
+            self.task_bar.show_cancelled("空间合成已取消")
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def _on_composite_failed(self, reason: str, suggestion: str) -> None:
+        self._task_mode = ""
+        self.hint_label.setText("空间合成失败：%s" % (reason or "未知错误"))
+        try:
+            self.task_bar.show_error(reason or "空间合成失败",
+                                     suggestion or "请检查输入文件与变量后重试。")
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------
+    # 双图卷帘对比
+    # ------------------------------------------------------------------
+    def _compare_current_field(self):
+        """当前画布可参与对比的二维场与标签。"""
+        if self._composite_active and self._last_composite is not None:
+            return self._last_composite.field, self._composite_label()
+        data = self._last_data
+        if data is None:
+            data = getattr(self.plot_view, "_data", None)
+        if data is None or getattr(data, "values", None) is None:
+            return None, ""
+        try:
+            if np.ndim(data.values) < 2:
+                return None, ""
+        except Exception:                                   # noqa: BLE001
+            return None, ""
+        label = getattr(self._spec, "title", None) or ""
+        if not label:
+            label = (getattr(data, "long_name", "")
+                     or getattr(data, "name", "") or "当前场")
+        return data, str(label)
+
+    def _show_compare_pair(self) -> bool:
+        a = self._compare_slots.get("A")
+        b = self._compare_slots.get("B")
+        if not a and not b:
+            return False
+        spec = self._spec.clone(kind="map") if self._spec is not None else PlotSpec()
+        self.compare_view.set_pair(
+            a["data"] if a else None, b["data"] if b else None,
+            label_a=(a["label"] if a else "图 A"),
+            label_b=(b["label"] if b else "图 B"),
+            spec=spec)
+        self.center_stack.setCurrentWidget(self.compare_view)
+        if a and b:
+            self.hint_label.setText("双图卷帘对比：图 A「%s」/ 图 B「%s」"
+                                    % (a["label"], b["label"]))
+        else:
+            self.hint_label.setText("双图卷帘对比：再设置另一幅即可左右卷帘对比")
+        return True
+
+    def pin_compare_slot(self, slot: str) -> bool:
+        """把当前渲染的 FieldData 与标签保存为对比图 A 或 B 槽。"""
+        slot = str(slot or "").strip().upper()
+        if slot not in ("A", "B"):
+            return False
+        data, label = self._compare_current_field()
+        if data is None:
+            self.hint_label.setText("当前画布还没有可对比的二维场")
+            return False
+        self._compare_slots[slot] = {"data": data, "label": label}
+        if all(self._compare_slots.get(k) for k in ("A", "B")):
+            return self._show_compare_pair()
+        self.hint_label.setText(
+            "已设为对比图 %s，再设置另一幅即可自动进入卷帘对比" % slot)
+        return True
+
+    def open_compare_view(self) -> bool:
+        """菜单/工具栏入口：进入双图卷帘对比工作台。"""
+        if (self._compare_slots.get("A") is None
+                and self._compare_slots.get("B") is None):
+            if self._last_single_data is not None and self._last_composite is not None:
+                self._compare_slots["A"] = {
+                    "data": self._last_single_data, "label": self._single_label()}
+                self._compare_slots["B"] = {
+                    "data": self._last_composite.field,
+                    "label": self._composite_label()}
+            else:
+                data, label = self._compare_current_field()
+                if data is not None:
+                    self._compare_slots["A"] = {"data": data, "label": label}
+        if self._show_compare_pair():
+            return True
+        spec = self._spec.clone(kind="map") if self._spec is not None else PlotSpec()
+        self.compare_view.set_pair(None, None, label_a="图 A", label_b="图 B",
+                                   spec=spec)
+        self.center_stack.setCurrentWidget(self.compare_view)
+        self.hint_label.setText("双图卷帘对比：右键画布可把当前场设为对比图 A / B")
+        return True
+
+    def compare_composite_with_current(self) -> bool:
+        """把当前单日场与刚算出的空间合成图一键放入卷帘对比。"""
+        if self._last_composite is None:
+            self._info("还没有合成图", "请先到「分析 → 多日合成去云…」生成合成场。")
+            return False
+        cur = self._last_single_data
+        if cur is None:
+            cand = getattr(self.plot_view, "_data", None)
+            if cand is not None and cand is not self._last_composite.field:
+                cur = cand
+        if cur is None:
+            self._info("缺少单日对比图", "请先查看一张单日地图，再与空间合成图卷帘对比。")
+            return False
+        self._last_single_data = cur
+        self._compare_slots["A"] = {"data": cur, "label": self._single_label()}
+        self._compare_slots["B"] = {"data": self._last_composite.field,
+                                    "label": self._composite_label()}
+        return self._show_compare_pair()
+
+    #: 语义别名
+    compare_with_composite = compare_composite_with_current
+    open_compare_with_composite = compare_composite_with_current
+    compare_single_with_composite = compare_composite_with_current
+
+    def exit_compare_view(self) -> None:
+        """退出双图对比并切回主画布。"""
+        self.center_stack.setCurrentWidget(self.plot_view)
+        self.hint_label.setText("已退出双图卷帘对比，返回主画布")
+
+    def _on_compare_exported(self, path: str) -> None:
+        self.hint_label.setText("对比图已导出 %s" % path)
+
+    close_compare_view = exit_compare_view
+
+    # ==================================================================
     # 导出 / 配置
     # ==================================================================
     def export_image(self) -> None:
         spec = self._collect_spec()
         is_series = spec.kind in ("series", "spectrum") and bool(self._series_paths)
-        if (not is_series and self._source is None) or not self.plot_view.has_plot:
+        use_composite = bool(
+            self._last_composite is not None
+            and (self._composite_active
+                 or (self._source is None and self.plot_view.has_plot)))
+        if ((not is_series and self._source is None and not use_composite)
+                or not self.plot_view.has_plot):
             self._info("还没有图", "请先打开数据集并出图。")
             return
-        ref_path = self._series_paths[0] if is_series else self._source.path
+        if is_series:
+            ref_path = self._series_paths[0]
+        elif use_composite and self._source is None:
+            ref_path = (self._datasets[0] if self._datasets else "composite.nc")
+        else:
+            ref_path = self._source.path
         stem = os.path.splitext(os.path.basename(ref_path))[0]
+        if use_composite:
+            stem = "%s_%s" % (stem, self._composite_params.get("stat", "mean"))
         base_dir = self._prefs.get("last_dir", "")
         if not base_dir or not os.path.isdir(base_dir):
             base_dir = os.path.dirname(ref_path) or os.path.expanduser("~")
@@ -1303,6 +1795,16 @@ class MainWindow(QMainWindow):
         # 直接存下来等于丢细节。这里用全分辨率（screen_cells=0）重新渲染一遍
         # 再保存 —— 「屏幕快、导出真」。
         export_spec = spec.clone(screen_cells=0, dpi=int(v["dpi"]))
+        if use_composite:
+            try:
+                from ..core.plot.base import render
+                self.hint_label.setText("正在按全分辨率渲染合成场…")
+                result = render(export_spec, self._last_composite.field)
+                self._save_export(result, v)
+            except Exception as exc:                    # noqa: BLE001
+                reason, suggestion = friendly_error_message(exc)
+                self._error("导出失败", "%s\n建议：%s" % (reason, suggestion))
+            return
         self._export_pending = v
         self._render_seq += 1
         self.hint_label.setText("正在按全分辨率渲染，请稍候…")
@@ -1336,35 +1838,77 @@ class MainWindow(QMainWindow):
         self.hint_label.setText("已复制到剪贴板" if ok else "复制失败（需要 Qt 剪贴板支持）")
 
     def export_data(self) -> None:
-        if self._source is None:
+        has_series = self._last_series is not None
+        has_composite = self._last_composite is not None
+        if self._source is None and not has_series and not has_composite:
             return
-        stem = os.path.splitext(os.path.basename(self._source.path))[0]
+        if self._source is not None:
+            stem = os.path.splitext(os.path.basename(self._source.path))[0]
+            var = self._spec.variable or "data"
+        elif has_series:
+            stem, var = "series", "timeseries"
+        else:
+            stem, var = "composite", "composite"
         default = os.path.join(self._prefs.get("last_dir", ""),
-                               "%s_%s.csv" % (stem, self._spec.variable))
-        dlg = dialogs.ExportDataDialog(self, default)
+                               "%s_%s.csv" % (stem, var))
+        try:
+            dlg = dialogs.ExportDataDialog(
+                self, default, has_series=has_series,
+                has_composite=has_composite)
+        except TypeError:
+            dlg = dialogs.ExportDataDialog(self, default)
         if dlg.exec() != dlg.Accepted:
             return
-        v = dlg.values()
+        self._export_data_values(dlg.values())
+
+    def _export_data_values(self, v: dict) -> None:
         try:
+            path = str((v or {}).get("path") or "").strip()
+            what = (v or {}).get("what")
+            if not path:
+                self._error("导出失败", "保存路径不能为空。")
+                return
             from ..core import export as ex
-            spec = self._collect_spec()
-            if v["what"] == "overview":
-                path = ex.export_overview(self._source, v["path"])
+            if what == "series_csv":
+                if self._last_series is None:
+                    raise ValueError("当前没有可导出的时序结果")
+                path = ex.export_series_csv(self._last_series, path)
+            elif what in ("indicators_csv", "indicators_json",
+                          "indicators_md"):
+                if self._last_series is None:
+                    raise ValueError("当前没有可导出的时序结果")
+                path = ex.export_indicators_report(
+                    self._last_series, self._last_indicators, path)
+            elif what in ("composite_csv", "composite_npz"):
+                if self._last_composite is None:
+                    raise ValueError("当前没有可导出的空间合成场")
+                field = self._last_composite.field
+                if what == "composite_csv":
+                    path = ex.export_grid_csv(field, path)
+                else:
+                    path = ex.export_grid_npz(field, path)
+            elif what == "overview":
+                if self._source is None:
+                    raise ValueError("当前没有已打开的数据集")
+                path = ex.export_overview(self._source, path)
             else:
+                if self._source is None:
+                    raise ValueError("当前没有已打开的数据集")
                 spec = self._collect_spec()
                 fd = self._source.read_field(spec.variable, spec.select)
                 from ..core.grid import subset_bbox
                 from ..core.plot.map_plot import _apply_data_masks
                 fd = subset_bbox(fd, spec.bbox)
                 fd = _apply_data_masks(fd, spec, self._source)
-                if v["what"] == "grid_npz":
-                    path = ex.export_grid_npz(fd, v["path"])
+                if what == "grid_npz":
+                    path = ex.export_grid_npz(fd, path)
                 else:
-                    path = ex.export_grid_csv(fd, v["path"])
+                    path = ex.export_grid_csv(fd, path)
             self.hint_label.setText("已导出 %s" % path)
             self._info("导出成功", "数据已保存到：\n%s" % path, icon="info")
         except Exception as exc:                        # noqa: BLE001
-            self._error("导出失败", str(exc))
+            reason, suggestion = friendly_error_message(exc)
+            self._error("导出失败", "%s\n建议：%s" % (reason, suggestion))
 
     def export_animation(self) -> None:
         if self._source is None:
@@ -1387,16 +1931,23 @@ class MainWindow(QMainWindow):
         v = dlg.values()
         prog = dialogs.ProgressDialog(self, "导出动画")
         try:
-            from ..core.animate import animate
+            from ..core.animate import AnimationCancelledError, animate
             path = animate(spec, self._source, dim=v["dim"], out_path=v["path"],
                            fps=v["fps"], start=v["start"], stop=v["stop"],
                            step=v["step"],
                            progress=lambda d, t: prog.set_progress(d, t, "渲染 %d/%d" % (d, t)),
                            on_cancel=prog.cancelled)
+            actual = str(path)
             prog.set_progress(1, 1, "完成")
-            self._info("动画已导出", path, icon="info")
+            self.hint_label.setText("动画已导出 %s" % actual)
+            self._info("动画已导出", actual, icon="info")
+        except AnimationCancelledError:
+            self.hint_label.setText("任务已取消：动画导出")
+            self._info("任务已取消", "动画导出已取消，未生成完整输出文件。", icon="info")
         except Exception as exc:                        # noqa: BLE001
-            self._error("导出动画失败", str(exc))
+            reason, suggestion = friendly_error_message(exc)
+            self.hint_label.setText("导出动画失败：%s" % reason)
+            self._error("导出动画失败", "%s\n建议：%s" % (reason, suggestion))
         finally:
             prog.finish()
 
@@ -1422,13 +1973,27 @@ class MainWindow(QMainWindow):
             result = batch_run(paths, spec, out_dir=v["out"], pattern=v["pattern"],
                                fmt=v["format"], dpi=v["dpi"], over_dim=v["over_dim"],
                                progress=lambda d, t, n: prog.set_progress(d, t, n),
-                               stop_flag=prog.cancelled)
+                               stop_flag=prog.cancelled,
+                               workers=int(v.get("workers", 1) or 1),
+                               skip_existing=bool(v.get("skip_existing", False)))
             report = write_batch_report(result, os.path.join(v["out"], "_batch_report.txt"))
-            self._info("批量完成",
-                       "成功 %d / 失败 %d\n报告：%s"
-                       % (result.n_ok, result.n_fail, report), icon="info")
+            if result.cancelled:
+                self.hint_label.setText("任务已取消：批量出图")
+                self._info("任务已取消",
+                           "批量出图已取消（已成功 %d / 失败 %d，跳过已存在 %d）\n报告：%s"
+                           % (result.n_ok, result.n_fail,
+                              int(getattr(result, "skipped_existing", 0) or 0),
+                              report), icon="info")
+            else:
+                self.hint_label.setText("批量出图完成：成功 %d / 失败 %d"
+                                        % (result.n_ok, result.n_fail))
+                self._info("批量完成",
+                           "成功 %d / 失败 %d\n报告：%s"
+                           % (result.n_ok, result.n_fail, report), icon="info")
         except Exception as exc:                        # noqa: BLE001
-            self._error("批量出图失败", str(exc))
+            reason, suggestion = friendly_error_message(exc)
+            self.hint_label.setText("批量出图失败：%s" % reason)
+            self._error("批量出图失败", "%s\n建议：%s" % (reason, suggestion))
         finally:
             prog.finish()
 
@@ -1643,6 +2208,8 @@ class MainWindow(QMainWindow):
         self.plot_view.finished(RenderResult(fig=fig, ax=ax, spec=spec2,
                                              data=fd, mappable=mesh))
         self._last_data = fd
+        self._last_single_data = fd
+        self._composite_active = False
         self.hint_label.setText("已显示：%s" % title)
         self._update_action_states()
 
@@ -1721,6 +2288,11 @@ class MainWindow(QMainWindow):
             # 再关主线程的数据集
             try:
                 self.renderer.shutdown()
+            except Exception:                           # noqa: BLE001
+                pass
+            try:
+                self.composite_runner.cancel()
+                self.composite_runner.wait(300)
             except Exception:                           # noqa: BLE001
                 pass
             if self._source is not None:
