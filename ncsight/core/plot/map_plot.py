@@ -16,19 +16,24 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from typing import Any, List, Optional
 
 import numpy as np
 
 from ncsight import style
+from ..cache import FIELD_CACHE, make_field_cache_key
 from ..detect import AxisRole
 from ..grid import coarsen_field, subset_bbox
 from ..overlay import (add_land_ocean_polys, add_overlays_plain,
                        add_overlays_projected, cartopy_available,
                        resolve_resolution)
+from ..reader import FieldData
 from .base import (PlotSpec, RenderResult, apply_labels, attach_colorbar,
-                   format_caption, get_palette_array, make_cmap_norm,
-                   make_figure, prepare_field, stats_annotation)
+                   check_cancel, compute_field_stats, format_caption,
+                   get_palette_array, make_cmap_norm, make_figure,
+                   prepare_field, stats_annotation)
 
 
 def _add_warning(warnings: Optional[List[str]], msg: str) -> None:
@@ -76,6 +81,128 @@ def _is_regular(fd) -> bool:
             and np.ndim(fd.x) == 1 and np.ndim(fd.y) == 1)
 
 
+def _axis_is_uniform_1d(axis) -> bool:
+    """判断单根坐标轴是否为长度 ≥ 2、严格单调且近似等距的一维轴。"""
+    if axis is None:
+        return False
+    if np.ma.isMaskedArray(axis) and np.any(np.ma.getmaskarray(axis)):
+        return False
+    try:
+        a = np.asarray(axis)
+        if a.ndim != 1 or a.size < 2:
+            return False
+        a = a.astype("float64", copy=False)
+    except (TypeError, ValueError):
+        return False
+    if not np.all(np.isfinite(a)):
+        return False
+    d = np.diff(a)
+    if not (np.all(d > 0.0) or np.all(d < 0.0)):
+        return False
+    ad = np.abs(d)
+    mean_step = float(np.mean(ad))
+    if not np.isfinite(mean_step) or mean_step <= 0.0:
+        return False
+    rel_dev = float(np.max(np.abs(ad - mean_step)) / mean_step)
+    return rel_dev < 1e-2
+
+
+def _is_uniform_1d_grid(x, y) -> bool:
+    """
+    精准检测规则一维等距网格（imshow 快车道前置条件）。
+
+    x/y 必须均为 1D、长度 ≥ 2、严格单调递增或递减，且相邻差分相对
+    平均步长的偏差 < 1e-2（容忍 float32 经纬度网格的舍入抖动）。
+    """
+    return _axis_is_uniform_1d(x) and _axis_is_uniform_1d(y)
+
+
+# --------------------------------------------------------------------------
+# 内嵌调色板小缓存：命中场数据缓存时也避免重复从磁盘读 palette 变量
+# --------------------------------------------------------------------------
+_PALETTE_CACHE = {}
+_PALETTE_LOCK = threading.Lock()
+
+
+def _get_palette_cached(source, warnings: Optional[List[str]] = None):
+    """带文件 stat 缓存的内嵌调色板读取；FieldData 源无调色板返回 None。"""
+    if isinstance(source, FieldData):
+        return None
+    path = getattr(source, "path", None)
+    if not path or str(path).lower().startswith(("http://", "https://", "dods://")):
+        return get_palette_array(source)
+    try:
+        st = os.stat(os.path.abspath(path))
+        key = (os.path.abspath(path), int(getattr(st, "st_mtime_ns", 0)),
+               int(st.st_size))
+    except OSError:
+        return get_palette_array(source)
+    with _PALETTE_LOCK:
+        if key in _PALETTE_CACHE:
+            return _PALETTE_CACHE[key]
+    try:
+        arr = get_palette_array(source)
+    except Exception as exc:                            # noqa: BLE001
+        _add_warning(warnings, "内嵌调色板读取失败，已忽略：%s: %s"
+                     % (type(exc).__name__, exc))
+        arr = None
+    with _PALETTE_LOCK:
+        if len(_PALETTE_CACHE) > 32:
+            _PALETTE_CACHE.clear()
+        _PALETTE_CACHE[key] = arr
+    return arr
+
+
+def _mask_cache_key(spec: PlotSpec):
+    """构造与掩膜配置对应的稳定缓存键片段（含 shapefile 文件 stat）。"""
+    ov = getattr(spec, "overlays", None)
+    shapefile_key = None
+    if spec.mask_shapefile:
+        shp = str(spec.mask_shapefile)
+        try:
+            ap = os.path.abspath(shp)
+            st = os.stat(ap)
+            shapefile_key = (
+                ap,
+                int(getattr(st, "st_mtime_ns",
+                            int(st.st_mtime * 1_000_000_000))),
+                int(st.st_size),
+            )
+        except OSError:
+            shapefile_key = (shp, 0, 0)
+    return (
+        bool(spec.mask_land),
+        spec.mask_polygon,
+        spec.mask_shapefile,
+        shapefile_key,
+        spec.mask_range,
+        spec.quality_var,
+        spec.quality_accept,
+        str(getattr(ov, "resolution", "auto") if ov is not None else "auto"),
+    )
+
+
+def _imshow_coordinates(shape, extent, origin):
+    """为 AxesImage 生成像素中心坐标 (ny, nx, 2)，兼容旧 get_coordinates 调用。"""
+    ny, nx = int(shape[0]), int(shape[1])
+    x = (float(extent[0]) + (np.arange(nx, dtype="float64") + 0.5)
+         * (float(extent[1]) - float(extent[0])) / max(1, nx))
+    if origin == "upper":
+        y = (float(extent[3]) - (np.arange(ny, dtype="float64") + 0.5)
+             * (float(extent[3]) - float(extent[2])) / max(1, ny))
+    else:
+        y = (float(extent[2]) + (np.arange(ny, dtype="float64") + 0.5)
+             * (float(extent[3]) - float(extent[2])) / max(1, ny))
+    xx, yy = np.meshgrid(x, y)
+    return np.stack([xx, yy], axis=-1)
+
+
+def _progress(progress, done: int, total: int, msg: str) -> None:
+    """安全回报渲染阶段进度。"""
+    if progress is not None:
+        progress(int(done), int(total), msg)
+
+
 def _apply_data_masks(fd, spec: PlotSpec, source=None,
                       warnings: Optional[List[str]] = None):
     """按 PlotSpec 上的掩膜配置过滤数据（陆地/多边形/阈值/质量标记）。"""
@@ -84,13 +211,20 @@ def _apply_data_masks(fd, spec: PlotSpec, source=None,
     if not need:
         return fd
     from .. import mask as _mask
-    if spec.quality_var and source is not None:
-        try:
-            fd = _mask.quality_mask(fd, spec.quality_var, spec.quality_accept,
-                                    source=source, bbox=spec.bbox)
-        except Exception as exc:                        # noqa: BLE001
-            _add_warning(warnings, "质量掩膜（%s）应用失败，已跳过：%s: %s"
-                         % (spec.quality_var, type(exc).__name__, exc))
+    if spec.quality_var:
+        if source is None:
+            _add_warning(
+                warnings,
+                "当前为内存派生/合成场，未在渲染阶段读取质量变量 %s"
+                "（请在合成/生成阶段完成质量过滤）" % spec.quality_var)
+        else:
+            try:
+                fd = _mask.quality_mask(fd, spec.quality_var,
+                                        spec.quality_accept,
+                                        source=source, bbox=spec.bbox)
+            except Exception as exc:                    # noqa: BLE001
+                _add_warning(warnings, "质量掩膜（%s）应用失败，已跳过：%s: %s"
+                             % (spec.quality_var, type(exc).__name__, exc))
     if spec.mask_land:
         try:
             res = resolve_resolution(spec.overlays.resolution, spec.bbox,
@@ -132,8 +266,14 @@ def _masks_active(spec: PlotSpec) -> bool:
                 or spec.mask_range or spec.quality_var)
 
 
-def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
+def render(spec: PlotSpec, source,
+           fig=None, ax=None, progress=None,
+           on_cancel=None) -> RenderResult:
     warnings: List[str] = []
+    check_cancel(on_cancel)
+    total_steps = 4
+    _progress(progress, 0, total_steps, "读取数据…")
+
     # ★ 只从磁盘读需要的那一块 ★
     # 屏幕渲染前先算「该读哪一块 + 用什么步长」。不做这一步的话，看一个
     # 30°x30° 的小区域也要先把整幅 4320x8640 读进内存（解包后约 300 MB）
@@ -141,50 +281,101 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
     #
     # 开了掩膜就退回全读：掩膜要读质量标记等辅助变量，形状必须与主数据
     # 严格一致，这种地方不做冒险的优化。
-    window = None
     screen_limit = int(spec.screen_cells or 0)
-    if screen_limit > 0 and not _masks_active(spec):
-        try:
-            # 读入比屏幕预算细一档的窗口，再用 nanmean 块聚合，
-            # 避免纯 stride 点抽稀在稀疏云洞上制造大量假空洞。
-            read_budget = max(screen_limit * 4, screen_limit)
-            window = source.plan_read_window(spec.variable, spec.bbox,
-                                             read_budget)
-        except Exception as exc:                        # noqa: BLE001
-            _add_warning(warnings, "读取窗口规划失败，已退回整幅读取：%s: %s"
-                         % (type(exc).__name__, exc))
-            window = None
+    is_field_source = isinstance(source, FieldData)
+    fd = None
+    precomputed_stats = None
 
-    fd = source.read_field(spec.variable, spec.select, window=window)
-    if window is None:
-        fd = subset_bbox(fd, spec.bbox)
-    fd = _apply_data_masks(fd, spec, source, warnings=warnings)
+    if is_field_source:
+        fd = source
+        if spec.bbox:
+            fd = subset_bbox(fd, spec.bbox)
+        _progress(progress, 1, total_steps, "应用数据掩膜…")
+        check_cancel(on_cancel)
+        fd = _apply_data_masks(fd, spec, None, warnings=warnings)
+        _progress(progress, 2, total_steps, "准备渲染数据…")
+        check_cancel(on_cancel)
+        # ★ 在屏幕降采样之前统计未降采样掩膜场，保证范围与全分辨率导出一致
+        precomputed_stats = compute_field_stats(fd.values)
+        fd = prepare_field(fd, spec)
+    else:
+        cache_key = None
+        path = getattr(source, "path", None)
+        can_cache = bool(path) and not str(path).lower().startswith(
+            ("http://", "https://", "dods://"))
+        if can_cache:
+            try:
+                cache_key = make_field_cache_key(
+                    path, spec.variable, select=spec.select,
+                    bbox=spec.bbox, target_cells=screen_limit,
+                    mask_key=_mask_cache_key(spec))
+            except Exception:                           # noqa: BLE001
+                cache_key = None
+        cached = None
+        cached_meta = {}
+        if cache_key is not None:
+            cached, cached_meta = FIELD_CACHE.get_entry(cache_key)
+        if cached is not None:
+            fd = cached
+            precomputed_stats = (cached_meta or {}).get("range_stats")
+            if precomputed_stats is None:
+                # 兼容无元信息旧条目：退化为从缓存场重新统计
+                precomputed_stats = compute_field_stats(fd.values)
+            _progress(progress, 1, total_steps,
+                      "命中缓存（跳过读盘与降采样）")
+            _progress(progress, 2, total_steps, "准备渲染数据…")
+        else:
+            window = None
+            if screen_limit > 0 and not _masks_active(spec):
+                try:
+                    # 读入比屏幕预算细一档的窗口，再用 nanmean 块聚合，
+                    # 避免纯 stride 点抽稀在稀疏云洞上制造大量假空洞。
+                    read_budget = max(screen_limit * 4, screen_limit)
+                    window = source.plan_read_window(
+                        spec.variable, spec.bbox, read_budget)
+                except Exception as exc:                # noqa: BLE001
+                    _add_warning(warnings,
+                                 "读取窗口规划失败，已退回整幅读取：%s: %s"
+                                 % (type(exc).__name__, exc))
+                    window = None
+            check_cancel(on_cancel)
+            fd = source.read_field(spec.variable, spec.select, window=window)
+            if window is None:
+                fd = subset_bbox(fd, spec.bbox)
+            check_cancel(on_cancel)
+            _progress(progress, 1, total_steps, "应用数据掩膜…")
+            fd = _apply_data_masks(fd, spec, source, warnings=warnings)
+            _progress(progress, 2, total_steps, "准备渲染数据…")
+            check_cancel(on_cancel)
+            # ★ 在 prepare_field 降采样之前，对未降采样的已掩膜场计算稳健统计，
+            #   随缓存条目保存，确保冷启动/缓存命中/全分辨率导出范围严格一致。
+            precomputed_stats = compute_field_stats(fd.values)
+            # 读盘、掩膜后的屏幕预算聚合统一在此完成并写入缓存
+            fd = prepare_field(fd, spec)
+            # 仅在读盘/掩膜阶段无降级告警时写入缓存，避免吞掉诊断信息
+            if cache_key is not None and not warnings:
+                try:
+                    FIELD_CACHE.put(cache_key, fd,
+                                    meta={"range_stats": precomputed_stats})
+                except Exception as exc:                # noqa: BLE001
+                    _add_warning(warnings, "场数据缓存写入失败，已跳过：%s: %s"
+                                 % (type(exc).__name__, exc))
+
+    check_cancel(on_cancel)
 
     # 数据可能不在经纬网格上（比如 (time, lat) 被当成 map）— 兜底退回折线
     if not (_is_regular(fd) or fd.values.ndim == 2):
         _add_warning(warnings, "数据不在规则经纬网格上，已回退为折线图渲染")
+        if is_field_source:
+            raise ValueError("FieldData 源不在规则经纬网格上，无法回退为折线图")
         from . import line_plot
         return line_plot.render(spec, source, fig=fig, ax=ax)
 
-    # ★ 顺序很重要：先在**降采样之前**算出色标范围，
-    #   这样屏幕上看的和导出的是同一个范围，不会因为降采样而轻微漂移。
-    palette = get_palette_array(source)
-    cmap, norm, (vmin, vmax) = make_cmap_norm(fd, spec, palette,
-                                              warnings=warnings)
-
-    # 已经按屏幕预算读过窗口的，用 nanmean 块聚合到目标格点预算；
-    # 未走窗口的走 prepare_field（内部同样优先 nanmean）。
-    if window is None:
-        fd = prepare_field(fd, spec)
-    else:
-        try:
-            ny, nx = fd.values.shape[:2]
-            if ny > 1 and nx > 1 and ny * nx > screen_limit:
-                fd = coarsen_field(fd, screen_limit, method="nanmean")
-        except Exception as exc:                        # noqa: BLE001
-            _add_warning(warnings, "屏幕预览 nanmean 聚合失败，已回退：%s: %s"
-                         % (type(exc).__name__, exc))
-            fd = prepare_field(fd, spec)
+    palette = _get_palette_cached(source, warnings)
+    cmap, norm, (vmin, vmax) = make_cmap_norm(
+        fd, spec, palette, warnings=warnings,
+        precomputed_stats=precomputed_stats)
+    # 说明：fd 已完成屏幕预算聚合（缓存项也直接是聚合后的场），无需再降采样。
 
     geo = fd.x_role is AxisRole.LON or fd.y_role is AxisRole.LAT
     projection = spec.projection or "PlateCarree"
@@ -200,7 +391,8 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
 
     if use_cartopy:
         result = _render_projected(spec, source, fd, cmap, norm, vmin, vmax,
-                                   projection, fig, warnings=warnings)
+                                   projection, fig, warnings=warnings,
+                                   progress=progress, on_cancel=on_cancel)
     else:
         if not cartopy_ok:
             if projection != "PlateCarree":
@@ -211,7 +403,10 @@ def render(spec: PlotSpec, source, fig=None, ax=None) -> RenderResult:
                 _add_warning(warnings,
                              "中心经度偏移需 cartopy 支持，已保持原始经度显示")
         result = _render_plain(spec, source, fd, cmap, norm, vmin, vmax,
-                               geo, fig, ax, warnings=warnings)
+                               geo, fig, ax, warnings=warnings,
+                               progress=progress, on_cancel=on_cancel)
+    check_cancel(on_cancel)
+    _progress(progress, total_steps, total_steps, "渲染完成")
     return result
 
 
@@ -262,7 +457,9 @@ def _lon_segments(fd, lon0: float, geo: bool):
 
 
 def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
-                  warnings: Optional[List[str]] = None):
+                  warnings: Optional[List[str]] = None,
+                  progress=None, on_cancel=None):
+    check_cancel(on_cancel)
     if fig is None:
         fig = make_figure(spec)
     if ax is None:
@@ -280,18 +477,73 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
         except Exception:                               # noqa: BLE001
             pass
 
-    segments, y_plot = _lon_segments(fd, spec.lon0, geo)
+    segments = None
+    y_plot = fd.y
+
+    def _get_segments():
+        nonlocal segments, y_plot
+        if segments is None:
+            segments, y_plot = _lon_segments(fd, spec.lon0, geo)
+        return segments
+
     mesh = None
-    for xs, vs in segments:
+    # ---- PlateCarree / 普通规则 1D 等距网格：imshow 极速快车道 ----
+    values_2d = np.asarray(fd.values).ndim == 2
+    can_imshow = (
+        values_2d and fd.x is not None and fd.y is not None
+        and _is_uniform_1d_grid(fd.x, fd.y)
+        and np.asarray(fd.values).shape == (
+            np.asarray(fd.y).size, np.asarray(fd.x).size))
+    if can_imshow:
         try:
-            m = ax.pcolormesh(xs, y_plot, vs, cmap=cmap, norm=norm,
-                              shading="auto", rasterized=True, zorder=3)
-        except Exception as exc:                        # noqa: BLE001
-            _add_warning(warnings, "等距圆柱网格绘制失败，已跳过该段：%s: %s"
-                         % (type(exc).__name__, exc))
-            continue
-        if mesh is None:
+            xs_u = np.asarray(fd.x, dtype="float64")
+            ys_u = np.asarray(fd.y, dtype="float64")
+            # 用 masked fill + 显式 float64 安全兼容 MaskedArray，NaN 由 Normalize 视为 bad
+            vals_u = np.asarray(np.ma.filled(fd.values, np.nan),
+                                dtype="float64")
+            x_min, x_max = float(np.min(xs_u)), float(np.max(xs_u))
+            y_min, y_max = float(np.min(ys_u)), float(np.max(ys_u))
+            dx = abs(float(xs_u[-1]) - float(xs_u[0])) / float(xs_u.size - 1)
+            dy = abs(float(ys_u[-1]) - float(ys_u[0])) / float(ys_u.size - 1)
+            extent = [x_min - dx / 2.0, x_max + dx / 2.0,
+                      y_min - dy / 2.0, y_max + dy / 2.0]
+            # 经度递减时翻转列，使像素列 0 对应最西侧（extent 左边界）
+            if xs_u[0] > xs_u[-1]:
+                vals_u = vals_u[:, ::-1]
+            # 纬度递减（VIIRS 90 -> -90）时首行对应北侧 → origin="upper"
+            origin = "upper" if ys_u[0] > ys_u[-1] else "lower"
+            m = ax.imshow(
+                vals_u, extent=extent, origin=origin,
+                cmap=cmap, norm=norm, interpolation="nearest",
+                aspect="equal" if geo else "auto", zorder=3)
+            # 兼容既有调用方对 pcolormesh mappable.get_coordinates() 的访问
+            try:
+                coords_shape = vals_u.shape
+                setattr(m, "get_coordinates",
+                        lambda _sh=coords_shape, _ext=extent, _org=origin:
+                        _imshow_coordinates(_sh, _ext, _org))
+            except Exception:                           # noqa: BLE001
+                pass
             mesh = m
+        except Exception as exc:                        # noqa: BLE001
+            _add_warning(
+                warnings,
+                "规则网格 imshow 快车道绘制失败，已回退 pcolormesh：%s: %s"
+                % (type(exc).__name__, exc))
+            mesh = None
+
+    check_cancel(on_cancel)
+    if mesh is None:
+        for xs, vs in _get_segments():
+            try:
+                m = ax.pcolormesh(xs, y_plot, vs, cmap=cmap, norm=norm,
+                                  shading="auto", rasterized=True, zorder=3)
+            except Exception as exc:                    # noqa: BLE001
+                _add_warning(warnings, "等距圆柱网格绘制失败，已跳过该段：%s: %s"
+                             % (type(exc).__name__, exc))
+                continue
+            if mesh is None:
+                mesh = m
 
     if not geo:
         ax.set_aspect("auto")
@@ -299,10 +551,14 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
         # 锁定等比例，消除全球图纵向拉伸
         ax.set_aspect("equal", adjustable="box")
 
+    check_cancel(on_cancel)
+    if progress is not None:
+        progress(3, 4, "叠加底图与坐标刻度…")
+
     if spec.show_contours:
         try:
             levels = np.linspace(vmin, vmax, max(3, spec.contour_levels))
-            for xs, vs in segments:
+            for xs, vs in _get_segments():
                 cs = ax.contour(xs, y_plot, vs, levels=levels,
                                 colors="#5b6472", linewidths=0.5,
                                 alpha=0.75, zorder=5)
@@ -333,8 +589,8 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
 
     if geo:
         try:
-            xmin = min(float(np.nanmin(s[0])) for s in segments)
-            xmax = max(float(np.nanmax(s[0])) for s in segments)
+            xmin = float(np.nanmin(fd.x))
+            xmax = float(np.nanmax(fd.x))
             ax.set_xlim(xmin, xmax)
             ax.set_ylim(float(np.nanmin(fd.y)), float(np.nanmax(fd.y)))
         except Exception as exc:                        # noqa: BLE001
@@ -363,11 +619,14 @@ def _render_plain(spec, source, fd, cmap, norm, vmin, vmax, geo, fig, ax,
 # 路径 2：投影地图 —— cartopy，必须降采样
 # --------------------------------------------------------------------------
 def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection,
-                      fig, warnings: Optional[List[str]] = None):
+                      fig, warnings: Optional[List[str]] = None,
+                      progress=None, on_cancel=None):
     import cartopy.crs as ccrs
 
+    check_cancel(on_cancel)
     # 投影前用 nanmean 块聚合替代纯 stride，显著提高稀疏云场有效像元保留率
     fd = coarsen_field(fd, max_cells=spec.max_cells, method="nanmean")
+    check_cancel(on_cancel)
     if fig is None:
         fig = style.new_figure(figsize=tuple(spec.figsize) if spec.figsize
                                else style.figure_preset(spec.preset),
@@ -411,6 +670,9 @@ def _render_projected(spec, source, fd, cmap, norm, vmin, vmax, projection,
                              transform=src_crs, cmap=cmap, norm=norm,
                              shading="auto", rasterized=True, zorder=3)
 
+    check_cancel(on_cancel)
+    if progress is not None:
+        progress(3, 4, "叠加底图与坐标刻度…")
     if spec.show_contours:
         try:
             levels = np.linspace(vmin, vmax, max(3, spec.contour_levels))
