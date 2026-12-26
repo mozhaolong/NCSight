@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional, Tuple
@@ -86,8 +87,10 @@ class PlotSpec:
     table_path: Optional[str] = None
     vmin: Optional[float] = None
     vmax: Optional[float] = None
+    #: True 时忽略文件属性建议范围，强制按真实数据 1%~99% 分位数贴合
+    fit_data: bool = False
     nbins: int = 21
-    discrete: bool = True
+    discrete: bool = False
     reverse: bool = False
     log: bool = False
     center_zero: bool = False
@@ -239,6 +242,8 @@ class RenderResult:
     #: 时序渲染时才有：序列本身与算出的指标
     series: Any = None
     indicators: List[Any] = field(default_factory=list)
+    #: 渲染过程中的降级/异常/范围收敛等诊断提示（中文可读）
+    warnings: List[str] = field(default_factory=list)
 
     def save(self, path: Optional[str] = None, **kw) -> str:
         path = path or self.spec.outfile or "ncsight.png"
@@ -272,47 +277,258 @@ def resolve_kind(spec: PlotSpec, source) -> str:
 
 
 
-def compute_range(data: FieldData, spec: PlotSpec) -> Tuple[float, float]:
-    """决定色标范围：用户指定 > 数据自带建议 > 稳健分位数。"""
+_UNIT_MAP = {
+    "degree_c": "°C", "degrees_c": "°C", "degc": "°C", "deg_c": "°C",
+    "degree_celsius": "°C", "degrees_celsius": "°C", "degrees_celcius": "°C",
+    "celsius": "°C", "°c": "°C",
+    "degrees_north": "°N", "degree_north": "°N", "degrees_n": "°N",
+    "degree_n": "°N", "deg_n": "°N", "degnorth": "°N",
+    "degrees_northward": "°N", "degrees_northwards": "°N",
+    "degrees_east": "°E", "degree_east": "°E", "degrees_e": "°E",
+    "degree_e": "°E", "deg_e": "°E", "degeast": "°E",
+    "degrees_eastward": "°E", "degrees_eastwards": "°E",
+}
+
+
+def _format_units(units: str) -> str:
+    """把 CF 单位美化为可读符号（degree_C → °C，degrees_north → °N 等）。"""
+    s = str(units or "").strip()
+    if not s:
+        return ""
+    key = s.lower().replace(" ", "_").replace("-", "_")
+    return _UNIT_MAP.get(key, s)
+
+
+def format_caption(data: Optional[FieldData]) -> str:
+    """生成可读标题（变量名 + 美化后的单位），不改变 FieldData.caption 契约。"""
+    if data is None:
+        return ""
+    label = data.label
+    unit = _format_units(getattr(data, "units", ""))
+    if unit:
+        return "%s (%s)" % (label, unit)
+    return label
+
+
+def _add_warning(warnings: Optional[List[str]], msg: str) -> None:
+    if warnings is not None and msg and msg not in warnings:
+        warnings.append(msg)
+
+
+def _nice_range(lo: float, hi: float) -> Tuple[float, float]:
+    """把稳健分位数范围向外取整到人类友好的边界（如 -0.39~30.68 → -2~32）。"""
+    lo, hi = float(lo), float(hi)
+    span = hi - lo
+    if not np.isfinite(span) or span <= 0:
+        return lo, hi
+    raw = span / 15.0
+    exp = int(math.floor(math.log10(raw)))
+    cands = []
+    for e in range(exp - 2, exp + 3):
+        for c in (1.0, 2.0, 2.5, 5.0, 10.0):
+            cands.append(c * (10.0 ** e))
+    step = min(cands, key=lambda c: abs(math.log(c / raw)))
+    nlo = math.floor(lo / step) * step
+    nhi = math.ceil(hi / step) * step
+    if nhi <= nlo:
+        nhi = nlo + step
+    # 消除浮点尾数误差
+    return round(nlo, 10), round(nhi, 10)
+
+
+def _is_sst_variable(var_info) -> bool:
+    name = str(getattr(var_info, "name", "") or "").strip().lower()
+    attrs = getattr(var_info, "attrs", None) or {}
+    sn = str(attrs.get("standard_name", "")
+             or getattr(var_info, "standard_name", "") or "").lower()
+    return ("sea_surface_temperature" in sn) or name == "sst"
+
+
+_DIVERGING_CMAP_TOKENS = (
+    "balance", "diff", "coolwarm", "rdbu", "spectral", "rdylbu", "rdylgn",
+    "brbg", "piyg", "puor", "bwr", "seismic", "vik", "roma", "broc",
+    "cork", "berlin", "lisbon", "managua", "curl", "delta",
+)
+
+
+def _is_diverging_cmap(cmap_name) -> bool:
+    """粗略判断色表是否为发散型（距平/正负差异类固定色阶不得被 hint 收敛）。"""
+    low = str(cmap_name or "").strip().lower()
+    if not low or low in ("auto", "__auto__"):
+        return False
+    return any(tok in low for tok in _DIVERGING_CMAP_TOKENS)
+
+
+def _is_anomaly_variable(var_info) -> bool:
+    """判断变量是否为距平/异常类（名称、long_name、standard_name 任一命中）。"""
+    attrs = getattr(var_info, "attrs", None) or {}
+    texts = [
+        str(getattr(var_info, "name", "") or "").lower(),
+        str(getattr(var_info, "long_name", "") or "").lower(),
+        str(attrs.get("long_name", "") or "").lower(),
+        str(attrs.get("standard_name", "") or "").lower(),
+    ]
+    return any(tok in t for t in texts
+               for tok in ("anom", "anomaly", "距平", "异常", "departure"))
+
+
+def _cmocean_has(name: str) -> bool:
+    try:
+        import cmocean
+        return hasattr(cmocean.cm, name)
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
+def recommend_colormap(var_info, spec: PlotSpec) -> str:
+    """
+    语义感知的默认色表推荐：
+
+    * 显式色表名（含 ``embedded`` 强制内嵌 OBPG 调色板）原样保留；
+    * 海温变量（standard_name 含 sea_surface_temperature 或变量名 sst）
+      且 ``cmap="auto"`` 时优先使用感知均匀的海洋学色表 thermal，
+      cmocean 不可用时回退 inferno/plasma，绝不落回刺眼彩虹；
+    * 其他变量保持 ``auto`` 既有解析行为（内嵌调色板优先）。
+    """
+    requested = str(getattr(spec, "cmap", "") or "auto").strip()
+    if requested and requested.lower() != "auto":
+        return requested
+    if _is_sst_variable(var_info):
+        if _cmocean_has("thermal"):
+            return "thermal"
+        try:
+            import matplotlib
+            for fallback in ("inferno", "plasma"):
+                if fallback in matplotlib.colormaps:
+                    return fallback
+        except Exception:                               # noqa: BLE001
+            pass
+        return "inferno"
+    return "auto"
+
+
+def compute_range(data: FieldData, spec: PlotSpec,
+                  warnings: Optional[List[str]] = None) -> Tuple[float, float]:
+    """决定色标范围：用户指定 > 数据自带建议（异常偏宽时自动收敛）> 稳健分位数。"""
     vmin, vmax = spec.vmin, spec.vmax
     if vmin is not None and vmax is not None:
         return float(vmin), float(vmax)
 
     from ..detect import detect_suggested_range
+    vals = np.asarray(data.values, dtype="float64").ravel()
+    vals = vals[np.isfinite(vals)]
+    n = int(vals.size)
+    p1 = p99 = None
+    if n > 0:
+        p1, p99 = float(np.percentile(vals, 1)), float(np.percentile(vals, 99))
+
+    def _robust() -> Tuple[float, float]:
+        if p1 is None or p99 is None:
+            return 0.0, 1.0
+        lo, hi = p1, p99
+        if hi <= lo:
+            hi = lo + 1.0
+        return lo, hi
+
     hint = detect_suggested_range(data.attrs)
-    if hint is None:
-        v = data.values
-        v = v[np.isfinite(v)]
-        if v.size:
-            lo, hi = float(np.percentile(v, 1)), float(np.percentile(v, 99))
-            if hi <= lo:
-                hi = lo + 1.0
-            hint = (lo, hi)
-        else:
-            hint = (0.0, 1.0)
+    unit = _format_units(getattr(data, "units", ""))
+
+    if spec.fit_data:
+        lo, hi = _robust()
+        if hint is not None and (vmin is None or vmax is None):
+            _add_warning(
+                warnings,
+                "已忽略文件建议范围 %g~%g%s，按真实数据 1%%~99%% 拟合色标范围"
+                % (hint[0], hint[1], unit))
+        if vmin is None:
+            vmin = lo
+        if vmax is None:
+            vmax = hi
+    elif hint is None:
+        lo, hi = _robust()
+        if vmin is None:
+            vmin = lo
+        if vmax is None:
+            vmax = hi
+    else:
+        hmin, hmax = float(hint[0]), float(hint[1])
+        used_hint = True
+        if n >= 20 and p1 is not None and p99 is not None:
+            p_span = p99 - p1
+            hint_span = hmax - hmin
+            upper_gap = hmax - p99
+            # 异常偏宽 hint 保护的收紧守卫：
+            # 1) center_zero / 发散色表 / 距平变量 / 关于 0 对称的 hint 不触发，
+            #    避免误伤距平与气候态固定色阶；
+            # 2) 必须同时满足绝对物理差值 > 5.0 与相对跨度条件，
+            #    这样 VIIRS SST(-2..45 vs p99≈30.7) 精准命中，小量程不误伤。
+            symmetric_hint = (hmin < 0.0 < hmax
+                              and abs(hmin + hmax) < 1e-6)
+            allow_converge = not (
+                spec.center_zero
+                or _is_diverging_cmap(spec.cmap)
+                or _is_anomaly_variable(data)
+                or symmetric_hint
+            )
+            if (allow_converge and p_span > 0 and upper_gap > 5.0
+                    and hint_span > 1.35 * p_span
+                    and upper_gap > 0.25 * p_span):
+                lo, hi = _nice_range(p1, p99)
+                _add_warning(
+                    warnings,
+                    "文件建议上限 %g%s 远高于 99%% 实测值 %.1f%s，"
+                    "已自动收敛色标范围以增强对比度"
+                    % (hmax, unit, p99, unit))
+                if vmin is None:
+                    vmin = lo
+                if vmax is None:
+                    vmax = hi
+                used_hint = False
+        if used_hint:
+            if vmin is None:
+                vmin = hmin
+            if vmax is None:
+                vmax = hmax
 
     if vmin is None:
-        vmin = hint[0]
+        vmin = 0.0
     if vmax is None:
-        vmax = hint[1]
+        vmax = float(vmin) + 1.0
     if vmax <= vmin:
-        vmax = vmin + 1.0
+        vmax = float(vmin) + 1.0
+    # center_zero=True 时确保最终范围严格跨越 0，避免 TwoSlopeNorm 静默失效
+    if spec.center_zero and not (float(vmin) < 0.0 < float(vmax)):
+        limit = max(abs(float(vmin)), abs(float(vmax)))
+        if not np.isfinite(limit) or limit <= 0.0:
+            limit = 1.0
+        vmin, vmax = -limit, limit
     return float(vmin), float(vmax)
 
 
 def make_cmap_norm(data: FieldData, spec: PlotSpec,
-                   palette_array=None) -> Tuple[Any, Any, Tuple[float, float]]:
-    vmin, vmax = compute_range(data, spec)
-    base = resolve_colormap(spec.cmap or "auto",
+                   palette_array=None, warnings: Optional[List[str]] = None
+                   ) -> Tuple[Any, Any, Tuple[float, float]]:
+    vmin, vmax = compute_range(data, spec, warnings=warnings)
+    cmap_name = recommend_colormap(data, spec)
+    base = resolve_colormap(cmap_name,
                             palette_array=palette_array,
                             table_path=spec.table_path,
                             reverse=spec.reverse)
     if spec.discrete and not spec.log:
         cmap = binned(base, spec.nbins)
     else:
-        cmap = base
+        try:
+            cmap = base.copy()
+        except Exception:                               # noqa: BLE001
+            cmap = base
+    # 显式设置缺测色；地图路径在开启陆地叠加时会再切为透明，以透出陆地填色
+    try:
+        cmap.set_bad(style.COLORS.get("bad_fill", "#f4f6f9"))
+    except Exception:                                   # noqa: BLE001
+        pass
     norm = make_norm(vmin, vmax, spec.nbins, log=spec.log,
-                     center_zero=spec.center_zero, discrete=spec.discrete and not spec.log)
+                     center_zero=spec.center_zero,
+                     discrete=spec.discrete and not spec.log)
     return cmap, norm, (vmin, vmax)
 
 
@@ -404,7 +620,8 @@ def prepare_field(fd: FieldData, spec: PlotSpec) -> FieldData:
     if ny * nx <= limit:
         return fd
     from ..grid import coarsen_field
-    return coarsen_field(fd, limit)
+    # 地图/屏幕预览优先使用分块 nanmean，稀疏云场有效像元保留率更高
+    return coarsen_field(fd, limit, method="nanmean")
 
 
 def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
@@ -477,58 +694,110 @@ def attach_colorbar(fig, ax, mappable, spec: PlotSpec, label: str = "",
             cbar.set_ticks(list(vals))
         except Exception:                               # noqa: BLE001
             pass
-    elif cb.nticks and cb.nticks > 1:
+    else:
+        # 未手动指定刻度时，优先使用人类可读的圆整刻度（0, 5, 10, …）
         try:
-            bounds = np.asarray(cbar.get_ticks())
-            lo = float(getattr(mappable.norm, "vmin", bounds.min()))
-            hi = float(getattr(mappable.norm, "vmax", bounds.max()))
-            cbar.set_ticks(np.linspace(lo, hi, int(cb.nticks)))
+            from matplotlib.colors import LogNorm
+            norm_obj = getattr(mappable, "norm", None)
+            if not isinstance(norm_obj, LogNorm):
+                bounds = getattr(norm_obj, "boundaries", None)
+                lo = getattr(norm_obj, "vmin", None)
+                hi = getattr(norm_obj, "vmax", None)
+                if (lo is None or hi is None) and bounds is not None:
+                    lo, hi = float(bounds[0]), float(bounds[-1])
+                if lo is not None and hi is not None:
+                    nb = int(cb.nticks) if cb.nticks and cb.nticks > 1 else 7
+                    nice = colorbar_mod.nice_ticks(float(lo), float(hi),
+                                                   nbins=nb)
+                    if nice:
+                        cbar.set_ticks(nice)
+            elif cb.nticks and cb.nticks > 1:
+                bounds = np.asarray(cbar.get_ticks())
+                lo = float(getattr(mappable.norm, "vmin", bounds.min()))
+                hi = float(getattr(mappable.norm, "vmax", bounds.max()))
+                cbar.set_ticks(np.linspace(lo, hi, int(cb.nticks)))
         except Exception:                               # noqa: BLE001
             pass
 
     # ---- 标注 ----
     raw = cb.label or label or ""
     name, unit = colorbar_mod.split_label(raw)
-    pos = cb.label_position or "auto"
+    unit = _format_units(unit)
+    if name and unit:
+        txt = "%s / %s" % (name, unit)
+    else:
+        txt = name or unit
+    pos = (cb.label_position or "auto").lower()
     if pos == "auto":
-        # 竖色标写在下方居中（比侧着读更省事）；横色标写在右边
-        pos = "right" if orientation == "horizontal" else "bottom"
-    if raw and pos != "none":
-        txt = name
-        if unit and cb.style in ("clean", "outline", "minimal"):
-            txt = "%s / %s" % (name, unit) if name else unit
-        elif unit:
-            txt = raw
+        # 竖直色标默认沿纵轴旋转排在色标外侧，绝不横排压住主图经度刻度
+        pos = "side"
+    if txt and pos != "none":
         lfs = cb.fontsize or max(6.8, base_fs - 0.4)
         try:
             if pos == "bottom":
-                cbar.ax.set_title("") if orientation == "vertical" else None
-                cbar.ax.set_xlabel(txt, fontsize=lfs,
-                                   color=style.COLORS["fg"], labelpad=3)
                 if orientation == "vertical":
                     cbar.set_label("")
                     cbar.ax.xaxis.set_label_position("bottom")
-                    cbar.ax.xaxis.tick_top()
                     cbar.ax.set_xlabel(txt, fontsize=lfs,
-                                       color=style.COLORS["fg"], labelpad=3)
+                                       color=style.COLORS["fg"], labelpad=4,
+                                       ha="center", rotation=0)
+                else:
+                    cbar.ax.set_title("")
+                    cbar.set_label(txt, fontsize=lfs,
+                                   color=style.COLORS["fg"], labelpad=4,
+                                   rotation=0)
             elif pos == "top":
+                cbar.set_label("")
                 cbar.ax.set_xlabel("")
                 cbar.ax.set_title(txt, fontsize=lfs, loc="center",
                                   color=style.COLORS["fg"], pad=4)
             else:
-                rot = 90 if orientation == "horizontal" else 270
-                if cb.label_rotate:
-                    cbar.set_label(txt, fontsize=lfs,
-                                   rotation=rot if orientation == "horizontal" else 90,
-                                   color=style.COLORS["fg"], labelpad=7)
+                # side：竖直色标旋转 90°/270° 居中排在色标外侧
+                if orientation == "vertical":
+                    rot = 270 if loc == "left" else 90
+                    cbar.set_label(txt, fontsize=lfs, rotation=rot,
+                                   color=style.COLORS["fg"], labelpad=8)
                 else:
-                    cbar.set_label(txt, fontsize=lfs,
-                                   color=style.COLORS["fg"], labelpad=6)
+                    rot = 90 if cb.label_rotate else 0
+                    cbar.set_label(txt, fontsize=lfs, rotation=rot,
+                                   color=style.COLORS["fg"], labelpad=4)
         except Exception:                               # noqa: BLE001
             try:
                 cbar.set_label(txt, fontsize=lfs)
             except Exception:                           # noqa: BLE001
                 pass
+
+    # ---- 自动为色标标题预留画布边距，避免窄图（单栏 8.3cm）右边界截断 ----
+    if orientation == "vertical" and txt and pos == "side":
+        try:
+            tick_fs_eff = max(5.0, tick_fs)
+            lfs_eff = cb.fontsize or max(6.8, base_fs - 0.4)
+            dpi = float(fig.dpi or 100.0)
+            tick_px = 0.62 * tick_fs_eff * dpi / 72.0 * 3.0
+            label_px = lfs_eff * dpi / 72.0 + 2.0
+            pad_px = 8.0 * dpi / 72.0 + 4.0
+            fig_w_px = max(1.0, float(fig.get_size_inches()[0]) * dpi)
+            margin = min(0.22, max(0.0, (tick_px + label_px + pad_px) / fig_w_px))
+            pos_main = ax.get_position()
+            pos_cb = cbar.ax.get_position()
+            if loc == "left":
+                if pos_cb.x0 < margin:
+                    delta = margin - pos_cb.x0
+                    new_w = max(0.1, pos_main.width - delta)
+                    ax.set_position([pos_main.x0 + delta, pos_main.y0,
+                                     new_w, pos_main.height])
+                    cbar.ax.set_position([pos_cb.x0 + delta, pos_cb.y0,
+                                          pos_cb.width, pos_cb.height])
+            else:
+                if pos_cb.x1 > 1.0 - margin:
+                    delta = pos_cb.x1 - (1.0 - margin)
+                    new_w = max(0.1, pos_main.width - delta)
+                    ax.set_position([pos_main.x0, pos_main.y0,
+                                     new_w, pos_main.height])
+                    cbar.ax.set_position([pos_cb.x0 - delta, pos_cb.y0,
+                                          pos_cb.width, pos_cb.height])
+        except Exception:                               # noqa: BLE001
+            pass
 
     # ---- 边框 / 装饰 ----
     ow = cb.outline_width if cb.outline_width >= 0 else sp.get("outline", 0.0)
@@ -608,7 +877,7 @@ def apply_labels(ax, spec: PlotSpec, data: Optional[FieldData] = None,
     ax.set_ylabel(spec.ylabel or default_ylabel)
     title = spec.title
     if title is None and data is not None:
-        title = data.caption
+        title = format_caption(data)
     if title:
         ax.set_title(title, loc="left")
     if spec.subtitle:

@@ -377,8 +377,9 @@ def _builtin_cmap(name: str) -> Optional[Colormap]:
     return None
 
 
-FALLBACK_STOPS = ["#2b0a3d", "#3b1f7a", "#2c5fa8", "#1f9bc9", "#26c6b0",
-                  "#a8e05f", "#f7e05b", "#f2a03d", "#e0503a", "#8e1b1b"]
+# 兜底色表：使用感知均匀的 inferno 风格色带，避免退回刺眼彩虹
+FALLBACK_STOPS = ["#000004", "#1b0c41", "#4a0c6b", "#781c6d", "#a52c60",
+                  "#cf4446", "#ed6925", "#fb9b06", "#f7d13d", "#fcffa4"]
 
 
 def fallback_colormap(name: str = "ncsight_default") -> Colormap:

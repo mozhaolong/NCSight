@@ -64,11 +64,114 @@ def coarsen_axis(axis: np.ndarray, n_target: int) -> np.ndarray:
     return axis[::step]
 
 
-def coarsen_field(fd: FieldData, max_cells: int = MAX_PROJECT_CELLS) -> FieldData:
+def _block_axis_mean(axis: np.ndarray, step: int, n_out: int) -> np.ndarray:
+    """按分块对一维坐标取均值（用于 nanmean 降采样后的坐标）。"""
+    a = np.asarray(axis, dtype="float64").ravel()
+    if a.size == 0 or n_out <= 0:
+        return a
+    edges = np.minimum(np.arange(n_out + 1, dtype="int64") * step, a.size)
+    cs = np.concatenate(([0.0], np.cumsum(a)))
+    counts = np.maximum(1, np.diff(edges))
+    return (cs[edges[1:]] - cs[edges[:-1]]) / counts
+
+
+def _block_mean_2d(arr: np.ndarray, sy: int, sx: int,
+                   cy: int, cx: int) -> np.ndarray:
+    """对二维坐标数组做分块均值，输出形状 (cy, cx)。"""
+    a = np.asarray(arr, dtype="float64")
+    ny, nx = a.shape
+    out = np.empty((cy, cx), dtype="float64")
+    chunk = 64
+    pad_w = cx * sx - nx
+    for r0 in range(0, cy, chunk):
+        r1 = min(cy, r0 + chunk)
+        y0, y1 = r0 * sy, min(r1 * sy, ny)
+        block = a[y0:y1, :]
+        pad_h = (r1 - r0) * sy - block.shape[0]
+        if pad_h or pad_w:
+            block = np.pad(block, ((0, pad_h), (0, pad_w)),
+                           mode="constant", constant_values=np.nan)
+        b = block.reshape(r1 - r0, sy, cx, sx)
+        valid = np.isfinite(b)
+        cnt = valid.sum(axis=(1, 3))
+        total = np.where(valid, b, 0.0).sum(axis=(1, 3), dtype=np.float64)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[r0:r1] = np.where(cnt > 0, total / cnt, np.nan)
+    return out
+
+
+def coarsen_nanmean(fd: FieldData, max_cells: int) -> FieldData:
     """
-    对二维场做整体降采样，x/y 用**同一个步长**抽样，
-    保证抽样后「数据形状」与「坐标长度」严格一致（pcolormesh 的硬要求）。
+    对超出 max_cells 的二维场做分块 ``nanmean`` 聚合（向量化 + 行分块控制内存）。
+
+    相比 ``[::sy, ::sx]`` 点抽稀，稀疏带云场（如 VIIRS SST）中只要块内
+    存在有效像元就能保留，显著提高有效像元覆盖率；无有效数据的块保持 NaN。
     """
+    if fd.values.ndim < 2 or max_cells <= 0:
+        return fd
+    ny, nx = fd.values.shape[:2]
+    if ny * nx <= max_cells:
+        return fd
+    sy, sx = coarsen_strides(ny, nx, max_cells)
+    if (sy, sx) == (1, 1):
+        return fd
+
+    vals = np.ma.filled(np.ma.asarray(fd.values, dtype="float64"), np.nan)
+    if vals.ndim != 2:
+        vals = np.asarray(vals, dtype="float64")
+    cy = (ny + sy - 1) // sy
+    cx = (nx + sx - 1) // sx
+    out = np.empty((cy, cx), dtype="float64")
+    pad_w = cx * sx - nx
+    # 按输出行分块处理，避免给 4320×8640 大场一次性复制多份数组
+    chunk = 64
+    for r0 in range(0, cy, chunk):
+        r1 = min(cy, r0 + chunk)
+        y0, y1 = r0 * sy, min(r1 * sy, ny)
+        block = vals[y0:y1, :]
+        pad_h = (r1 - r0) * sy - block.shape[0]
+        if pad_h or pad_w:
+            block = np.pad(block, ((0, pad_h), (0, pad_w)),
+                           mode="constant", constant_values=np.nan)
+        b = block.reshape(r1 - r0, sy, cx, sx)
+        valid = np.isfinite(b)
+        cnt = valid.sum(axis=(1, 3))
+        total = np.where(valid, b, 0.0).sum(axis=(1, 3), dtype=np.float64)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[r0:r1] = np.where(cnt > 0, total / cnt, np.nan)
+
+    x, y = fd.x, fd.y
+    if x is not None:
+        if np.ndim(x) == 1 and np.asarray(x).size == nx:
+            x = _block_axis_mean(x, sx, cx)
+        elif np.ndim(x) == 2 and np.asarray(x).shape == (ny, nx):
+            x = _block_mean_2d(x, sy, sx, cy, cx)
+    if y is not None:
+        if np.ndim(y) == 1 and np.asarray(y).size == ny:
+            y = _block_axis_mean(y, sy, cy)
+        elif np.ndim(y) == 2 and np.asarray(y).shape == (ny, nx):
+            y = _block_mean_2d(y, sy, sx, cy, cx)
+
+    return FieldData(
+        name=fd.name, values=out, x=x, y=y,
+        x_name=fd.x_name, y_name=fd.y_name,
+        x_role=fd.x_role, y_role=fd.y_role,
+        long_name=fd.long_name, units=fd.units,
+        dims=fd.dims, select=dict(fd.select), attrs=dict(fd.attrs),
+    )
+
+
+def coarsen_field(fd: FieldData, max_cells: int = MAX_PROJECT_CELLS,
+                  method: str = "stride") -> FieldData:
+    """
+    对二维场做整体降采样。
+
+    method="stride"   保留原有同步长点抽稀（向后兼容）；
+    method="nanmean"  分块 nanmean 聚合，地图预览/大网格优先使用，
+                      稀疏云场有效像元保留率显著更高。
+    """
+    if (method or "stride").lower() == "nanmean":
+        return coarsen_nanmean(fd, max_cells)
     ny, nx = fd.values.shape
     if max_cells <= 0 or ny * nx <= max_cells:
         return fd
