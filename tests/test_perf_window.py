@@ -40,9 +40,10 @@ class TestIndexRange:
         a = np.linspace(0, 100, 101)
         assert _index_range(a, 20, 10) == _index_range(a, 10, 20)
 
-    def test_超出范围时给出全轴(self):
+    def test_超出范围时抛出ValueError(self):
         a = np.linspace(0, 10, 11)
-        assert _index_range(a, 100, 200) == (0, 11)
+        with pytest.raises(ValueError):
+            _index_range(a, 100, 200)
 
     def test_空轴不崩(self):
         assert _index_range(np.array([]), 0, 1) == (0, 0)
